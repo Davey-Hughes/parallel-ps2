@@ -44,9 +44,9 @@ typedef struct hdd_image hdd_image_t;
 /* Which kind path is, by its extension: .vhd, .chd, anything else raw. */
 int hdd_image_kind(const char* path);
 
-/* NULL, logged, when path cannot be opened as its kind (a raw path is
- * never opened here). */
-hdd_image_t* hdd_image_open(const char* path);
+/* NULL when path cannot be opened as its kind (never raw). A read-only
+ * CHD still reads an existing overlay. */
+hdd_image_t* hdd_image_open(const char* path, bool read_only);
 void hdd_image_close(hdd_image_t* img);
 
 /* The size of the disk the image holds, in bytes. */
@@ -54,7 +54,7 @@ uint64_t hdd_image_size(const hdd_image_t* img);
 
 bool hdd_image_read(hdd_image_t* img, uint64_t offset, void* dst, uint32_t len);
 bool hdd_image_write(hdd_image_t* img, uint64_t offset, const void* src, uint32_t len);
-/* What is written so far, on the medium. */
+/* What is written so far, on the medium. No-op on a read-only image. */
 bool hdd_image_flush(hdd_image_t* img);
 
 #ifdef __cplusplus

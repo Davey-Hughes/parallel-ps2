@@ -198,6 +198,8 @@ int ata_write_landed(ata_state_t* ata)
 
 void ata_write_pump(ata_state_t* ata)
 {
+	if (ata->readOnly)
+		return;
 	if (ata->wrStaged)
 	{
 		const int n = ata_write_place(ata, ata->wrStage, ata->wrStaged);
@@ -219,7 +221,7 @@ void ata_write_pump(ata_state_t* ata)
 
 void ata_write_dma8_mem(ata_state_t* ata, uint8_t* pMem, int size)
 {
-	if ((ata->udmaMode >= 0) && dev9_ata_dma_enabled())
+	if (!ata->readOnly && (ata->udmaMode >= 0) && dev9_ata_dma_enabled())
 	{
 		const int total = ata->nsector * 512;
 		log_cb(RETRO_LOG_DEBUG, "DEV9: DMA write, size %i, transferred %i, total size %i\n",
@@ -281,6 +283,14 @@ void ata_hdd_write_dma(ata_state_t* ata, bool isLBA48)
 {
 	if (!ata_pre_cmd(ata))
 		return;
+	if (ata->readOnly)
+	{
+		ata->dmaReady = false;
+		ata->regStatus |= ATA_STAT_ERR;
+		ata->regError |= ATA_ERR_ABORT;
+		ata_post_cmd_no_data(ata);
+		return;
+	}
 	log_cb(RETRO_LOG_DEBUG, "DEV9: HDD_WriteDMA\n");
 
 	ata_ide_cmd_lba48_transform(ata, isLBA48);

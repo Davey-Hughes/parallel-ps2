@@ -47,7 +47,7 @@ dev9Struct dev9;
 /* #define HDD_48BIT */
 
 /* clang-format off */
-u8 eeprom[] = {
+static const u8 eeprom_defaults[] = {
 	/* 0x6D, 0x76, 0x63, 0x61, 0x31, 0x30, 0x08, 0x01, */
 	0x76, 0x6D, 0x61, 0x63, 0x30, 0x31, 0x07, 0x02,
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -60,9 +60,10 @@ u8 eeprom[] = {
 };
 /* clang-format on */
 
-/* eeprom.dat, in the working directory, mapped over the built-in EEPROM
- * when it is there and holds all 64 bytes. */
-#define EEPROM_BYTES 64
+#define EEPROM_BYTES sizeof(eeprom_defaults)
+static u16 eeprom_primary[EEPROM_BYTES / sizeof(u16)];
+static u16 eeprom_session[EEPROM_BYTES / sizeof(u16)];
+static bool eeprom_primary_initialized;
 #ifdef _WIN32
 static HANDLE hEeprom = INVALID_HANDLE_VALUE;
 static HANDLE mapping;
@@ -71,6 +72,36 @@ static int hEeprom = -1;
 #endif
 
 static bool isRunning = false;
+
+/* The session owns these bytes; no file handle survives the read. */
+static void eeprom_load_session(void)
+{
+	bool loaded = false;
+#ifdef _WIN32
+	HANDLE fd = CreateFileW(L"eeprom.dat", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+		FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (fd != INVALID_HANDLE_VALUE)
+	{
+		DWORD got;
+		loaded = GetFileType(fd) == FILE_TYPE_DISK &&
+			ReadFile(fd, eeprom_session, EEPROM_BYTES, &got, NULL) && got == EEPROM_BYTES;
+		CloseHandle(fd);
+	}
+#elif defined(HAVE_MMAN)
+	/* A FIFO must not block before we can check the opened file's type. */
+	int fd = open("eeprom.dat", O_RDONLY | O_NONBLOCK, 0);
+	if (fd >= 0)
+	{
+		struct stat st;
+		loaded = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)EEPROM_BYTES &&
+			read(fd, eeprom_session, EEPROM_BYTES) == (ssize_t)EEPROM_BYTES;
+		close(fd);
+	}
+#endif
+	if (!loaded)
+		memcpy(eeprom_session, eeprom_defaults, EEPROM_BYTES);
+	dev9.eeprom = eeprom_session;
+}
 
 /* What a game reads of the EEPROM: the file's when it can be mapped
  * whole, else the built-in one. A map that failed, or of a file shorter
@@ -82,9 +113,20 @@ static void eeprom_map(void)
 #if !defined(_WIN32) && defined(HAVE_MMAN)
 	struct stat st;
 #endif
-	dev9.eeprom = (u16*)eeprom;
+	if (!emu_persistence_allowed())
+	{
+		eeprom_load_session();
+		return;
+	}
+	if (!eeprom_primary_initialized)
+	{
+		memcpy(eeprom_primary, eeprom_defaults, EEPROM_BYTES);
+		eeprom_primary_initialized = true;
+	}
+	dev9.eeprom = eeprom_primary;
 #ifdef _WIN32
-	hEeprom = CreateFileW(L"eeprom.dat", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, NULL);
+	hEeprom = CreateFileW(L"eeprom.dat", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+		NULL, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, NULL);
 	if (hEeprom == INVALID_HANDLE_VALUE)
 		return;
 	if (GetFileSize(hEeprom, NULL) >= EEPROM_BYTES)
@@ -108,7 +150,7 @@ static void eeprom_map(void)
 	hEeprom = open("eeprom.dat", O_RDWR, 0);
 	if (hEeprom < 0)
 		return;
-	if (fstat(hEeprom, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= EEPROM_BYTES)
+	if (fstat(hEeprom, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)EEPROM_BYTES)
 	{
 		void* view = mmap(NULL, EEPROM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, hEeprom, 0);
 		if (view != MAP_FAILED)
@@ -124,27 +166,24 @@ static void eeprom_map(void)
 
 static void eeprom_unmap(void)
 {
-	if (dev9.eeprom && dev9.eeprom != (u16*)eeprom)
-	{
-#ifdef _WIN32
-		UnmapViewOfFile(dev9.eeprom);
-#elif defined(HAVE_MMAN)
-		munmap(dev9.eeprom, EEPROM_BYTES);
-#endif
-	}
-	dev9.eeprom = (u16*)eeprom;
 #ifdef _WIN32
 	if (mapping)
+	{
+		UnmapViewOfFile(dev9.eeprom);
 		CloseHandle(mapping);
-	mapping = NULL;
-	if (hEeprom != INVALID_HANDLE_VALUE)
 		CloseHandle(hEeprom);
-	hEeprom = INVALID_HANDLE_VALUE;
+		mapping = NULL;
+		hEeprom = INVALID_HANDLE_VALUE;
+	}
 #elif defined(HAVE_MMAN)
 	if (hEeprom >= 0)
+	{
+		munmap(dev9.eeprom, EEPROM_BYTES);
 		close(hEeprom);
-	hEeprom = -1;
+		hEeprom = -1;
+	}
 #endif
+	dev9.eeprom = NULL;
 }
 
 /* The HDD image's path, UTF-8, under the settings folder unless given
@@ -203,7 +242,7 @@ void DEV9shutdown(void)
  * the image with the extension .hddid. */
 static int dev9_ata_open(const char* hddPath)
 {
-	if (ata_open(dev9.ata, hddPath, EmuConfig.DEV9.HddSizeSectors) != 0)
+	if (ata_open(dev9.ata, hddPath, EmuConfig.DEV9.HddSizeSectors, !emu_persistence_allowed()) != 0)
 		return -1;
 	if (EmuConfig.DEV9.HddIdFile[0])
 		ata_load_hdd_id(dev9.ata, EmuConfig.DEV9.HddIdFile);
@@ -222,11 +261,22 @@ static int dev9_ata_open(const char* hddPath)
 	return 0;
 }
 
+static void dev9_ata_close(void)
+{
+	ata_close(dev9.ata);
+	if (dev9.ata->readOnly)
+	{
+		dev9.fifo_bytes_write = 0;
+		dev9.fifo_bytes_read = 0;
+		dev9_irq_cause_clear(SPD_INTR_ATA_FIFO_DATA | SPD_INTR_ATA_FIFO_EMPTY | SPD_INTR_ATA_FIFO_FULL);
+	}
+}
+
 s32 DEV9open(void)
 {
 	const char* hddPath;
 	log_cb(RETRO_LOG_DEBUG, "DEV9: DEV9open\n");
-	log_cb(RETRO_LOG_DEBUG, "DEV9: open r+: %s\n", EmuConfig.DEV9.HddFile);
+	log_cb(RETRO_LOG_DEBUG, "DEV9: HDD image: %s\n", EmuConfig.DEV9.HddFile);
 
 	hddPath = GetHDDPath();
 
@@ -247,7 +297,7 @@ void DEV9close(void)
 {
 	log_cb(RETRO_LOG_DEBUG, "DEV9: DEV9close\n");
 
-	ata_close(dev9.ata);
+	dev9_ata_close();
 	TermNet();
 	isRunning = false;
 }
@@ -1093,8 +1143,8 @@ void DEV9writeDMA8Mem(u32* pMem, int size)
 		smap_writeDMA8Mem(pMem, size);
 	else
 	{
-		if (dev9.xfr_ctrl & SPD_XFR_DMAEN &&
-			dev9.xfr_ctrl & SPD_XFR_WRITE)
+		if ((dev9.xfr_ctrl & SPD_XFR_DMAEN) && (dev9.xfr_ctrl & SPD_XFR_WRITE) &&
+			!dev9.ata->readOnly)
 		{
 			IOPWriteFIFO(size);
 			ata_write_dma8_mem(dev9.ata, (u8*)pMem, size);
@@ -1129,13 +1179,12 @@ void DEV9CheckChanges(const Pcsx2Config* old_config)
 	{
 		if (old_config->DEV9.HddEnable)
 		{
-			/* ATA::Open/Close dosn't set any regs */
-			/* So we can close/open to apply settings */
+			/* Reopen the backing image when its settings change. */
 			if (strcmp(EmuConfig.DEV9.HddFile, old_config->DEV9.HddFile) != 0 ||
 				strcmp(EmuConfig.DEV9.HddIdFile, old_config->DEV9.HddIdFile) != 0 ||
 				EmuConfig.DEV9.HddSizeSectors != old_config->DEV9.HddSizeSectors)
 			{
-				ata_close(dev9.ata);
+				dev9_ata_close();
 				if (dev9_ata_open(hddPath) != 0)
 					EmuConfig.DEV9.HddEnable = false;
 			}
@@ -1144,5 +1193,5 @@ void DEV9CheckChanges(const Pcsx2Config* old_config)
 			EmuConfig.DEV9.HddEnable = false;
 	}
 	else if (old_config->DEV9.HddEnable)
-		ata_close(dev9.ata);
+		dev9_ata_close();
 }

@@ -36,6 +36,7 @@
 
 #include "DEV9/ATA/ATA.h"
 #include "../hddimage/images.h"
+#include "../persistence_audit.h"
 
 #define REGION_SECTORS 256
 #define IMAGE_SECTORS  (REGION_SECTORS * 2)
@@ -243,7 +244,7 @@ static int make_image(const char* path)
 		hdd_image_t* img;
 		int ok;
 		/* 16 KiB blocks, so the run allocates them as it goes. */
-		if (!img_write_dynamic_vhd(path, sizeof(disk), 16384) || !(img = hdd_image_open(path)))
+		if (!img_write_dynamic_vhd(path, sizeof(disk), 16384) || !(img = hdd_image_open(path, false)))
 			return 0;
 		ok = hdd_image_write(img, REGION_SECTORS * 512, disk + REGION_SECTORS * 512,
 			(IMAGE_SECTORS - REGION_SECTORS) * 512);
@@ -263,7 +264,7 @@ static void check_image(const char* path, int round)
 	unsigned s, i;
 	FILE* f = NULL;
 	hdd_image_t* img = NULL;
-	if (s_kind == HDD_IMAGE_RAW ? !(f = fopen(path, "rb")) : !(img = hdd_image_open(path)))
+	if (s_kind == HDD_IMAGE_RAW ? !(f = fopen(path, "rb")) : !(img = hdd_image_open(path, false)))
 	{
 		fail("image could not be reopened", -1, -1);
 		return;
@@ -329,7 +330,7 @@ static void check_big_read(void)
 			fputc(fixed_byte(s, i), f);
 	fclose(f);
 	ata = ata_new();
-	if (!ata || ata_open(ata, path, BIG_SECTORS) != 0)
+	if (!ata || ata_open(ata, path, BIG_SECTORS, false) != 0)
 	{
 		fail("big read: ata_open", 0, 0);
 		return;
@@ -468,7 +469,7 @@ static void check_big_write(void)
 			fputc(fixed_byte(s, i), f);
 	fclose(f);
 	ata = ata_new();
-	if (!ata || ata_open(ata, path, BIG_SECTORS) != 0)
+	if (!ata || ata_open(ata, path, BIG_SECTORS, false) != 0)
 	{
 		fail("big write: ata_open", 0, 0);
 		return;
@@ -577,26 +578,22 @@ static void check_dma_bounds(const char* path)
 	size_t i;
 	int bad = 0;
 
-	if (!ata || ata_open(ata, path, IMAGE_SECTORS) != 0)
+	if (!ata || ata_open(ata, path, IMAGE_SECTORS, false) != 0)
 	{
 		fail("dma: ata_open", 0, 0);
 		return;
 	}
 	s_dma_enabled = 1;
 	ata->udmaMode  = 5;
-	ata->regSelect = 0x40;
-	ata->lba48     = false;
-	ata_hdd_set_lba(ata, 0);
-
-	ata->nsector             = 1;
-	/* as ata_hdd_write_dma leaves it for the DMA */
-	ata->wrTransferred       = 0;
-	ata->wrBase              = 0;
-	ata->wrLanded            = 0;
-	ata->wrStaged            = 0;
-	ata->currentWrite        = NULL;
-	ata->currentWriteSectors = 0;
-	ata->dmaReady            = true;
+	ata_write16(ata, ATA_R_SELECT, 0x40);
+	ata_write16(ata, ATA_R_SECTOR, 0);
+	ata_write16(ata, ATA_R_LCYL, 0);
+	ata_write16(ata, ATA_R_HCYL, 0);
+	ata_write16(ata, ATA_R_NSECTOR, 1);
+	ata_write16(ata, ATA_R_CMD, 0xca);
+	if ((ata_read16(ata, ATA_R_STATUS) & (ATA_STAT_ERR | ATA_STAT_DRQ)) != ATA_STAT_DRQ ||
+		!ata->dmaReady)
+		fail("dma: primary WRITE DMA requests data", 0, 0);
 	memset(iop, 0x5a, 4096);
 	ata_write_dma8_mem(ata, iop, 4096);
 	if (ata->currentWrite != NULL || ata->wrTransferred != 0)
@@ -635,7 +632,7 @@ static void check_hdd_id(const char* path)
 	FILE* f;
 	int bad = 0;
 
-	if (!ata || ata_open(ata, path, IMAGE_SECTORS) != 0)
+	if (!ata || ata_open(ata, path, IMAGE_SECTORS, false) != 0)
 	{
 		fail("hdd id: ata_open", 0, 0);
 		return;
@@ -669,6 +666,109 @@ static void check_hdd_id(const char* path)
 	ata_free(ata);
 }
 
+static void check_write_protect(const char* path)
+{
+	static const char missing[] = "ata_missing.img";
+	ata_state_t* ata = ata_new();
+	uint8_t sector[512];
+	int i, pass;
+
+	if (!ata)
+	{
+		fail("write-protected ATA: allocate test device", 0, 0);
+		return;
+	}
+	remove(missing);
+	audit_persistence(true);
+	if (ata_open(ata, missing, IMAGE_SECTORS, true) == 0 || ata->readBuffer ||
+		ata->hddImage || ata->hddImg || ata->ioRunning || path_is_valid(missing))
+		fail("write-protected ATA: missing image leaves no open device", 0, 0);
+	for (pass = 0; pass < 2; pass++)
+	{
+		if (ata_open(ata, path, IMAGE_SECTORS, true) != 0)
+		{
+			fail("write-protected ATA: open/reopen", 0, 0);
+			break;
+		}
+		s_dma_enabled = 1;
+		ata->udmaMode = 5;
+		ata_write16(ata, ATA_R_SELECT, 0x40);
+		ata_write16(ata, ATA_R_SECTOR, REGION_SECTORS & 0xff);
+		ata_write16(ata, ATA_R_LCYL, REGION_SECTORS >> 8);
+		ata_write16(ata, ATA_R_NSECTOR, 1);
+		ata_write16(ata, ATA_R_CMD, 0x30);
+		if (!(ata_read16(ata, ATA_R_STATUS) & ATA_STAT_ERR) ||
+			!(ata_read16(ata, ATA_R_ERROR) & ATA_ERR_ABORT))
+			fail("write-protected ATA: existing WRITE SECTORS abort", 0, 0);
+		ata_write16(ata, ATA_R_CMD, 0xca);
+		if ((ata_read16(ata, ATA_R_STATUS) & (ATA_STAT_ERR | ATA_STAT_DRQ | ATA_STAT_BUSY)) != ATA_STAT_ERR ||
+			!(ata_read16(ata, ATA_R_ERROR) & ATA_ERR_ABORT) || ata->dmaReady)
+			fail("write-protected ATA: WRITE DMA must abort without requesting data", 0, 0);
+		memset(sector, 0x36, sizeof(sector));
+		ata_write_dma8_mem(ata, sector, sizeof(sector));
+		if (ata->currentWrite || ata->wrStaged || !ata_write_queue_is_empty(&ata->writeQueue))
+			fail("write-protected ATA: unsolicited DMA must not stage or enqueue", 0, 0);
+		ata_write16(ata, ATA_R_CMD, 0xe7);
+		for (i = 0; i < 100000 && (ata_read16(ata, ATA_R_STATUS) & ATA_STAT_BUSY); i++)
+		{
+			ata_async(ata, 0);
+			sthread_yield();
+		}
+		if (ata_read16(ata, ATA_R_STATUS) & (ATA_STAT_BUSY | ATA_STAT_ERR))
+			fail("write-protected ATA: FLUSH CACHE must complete", 0, 0);
+		ata_write16(ata, ATA_R_SECTOR, REGION_SECTORS & 0xff);
+		ata_write16(ata, ATA_R_LCYL, REGION_SECTORS >> 8);
+		ata_write16(ata, ATA_R_NSECTOR, 1);
+		ata_write16(ata, ATA_R_CMD, pass ? 0xc8 : 0x20);
+		for (i = 0; i < 100000 && !(ata_read16(ata, ATA_R_STATUS) & ATA_STAT_DRQ); i++)
+		{
+			ata_async(ata, 0);
+			sthread_yield();
+		}
+		if (pass)
+			ata_read_dma8_mem(ata, sector, sizeof(sector));
+		else
+			for (i = 0; i < 512; i += 2)
+			{
+				const uint16_t word = ata_read16(ata, ATA_R_DATA);
+				sector[i] = (uint8_t)word;
+				sector[i + 1] = (uint8_t)(word >> 8);
+			}
+		for (i = 0; i < 512; i++)
+		{
+			if (sector[i] != fixed_byte(REGION_SECTORS, i))
+			{
+				fail("write-protected ATA: PIO/DMA reads return original data", REGION_SECTORS, i);
+				break;
+			}
+		}
+		/* Detach while a PIO read still owns its sector. */
+		if (!pass)
+		{
+			ata_write16(ata, ATA_R_SECTOR, REGION_SECTORS & 0xff);
+			ata_write16(ata, ATA_R_LCYL, REGION_SECTORS >> 8);
+			ata_write16(ata, ATA_R_NSECTOR, 1);
+			ata_write16(ata, ATA_R_CMD, 0x20);
+			for (i = 0; i < 100000 && !(ata_read16(ata, ATA_R_STATUS) & ATA_STAT_DRQ); i++)
+			{
+				ata_async(ata, 0);
+				sthread_yield();
+			}
+			if (!(ata_read16(ata, ATA_R_STATUS) & ATA_STAT_DRQ))
+				fail("write-protected ATA: PIO data ready before detach", REGION_SECTORS, 0);
+		}
+		ata_close(ata);
+		if ((ata_read16(ata, ATA_R_STATUS) & (ATA_STAT_BUSY | ATA_STAT_DRQ)) ||
+			ata_read16(ata, ATA_R_DATA) != 0xff)
+			fail("write-protected ATA: detach must retire the old read", REGION_SECTORS, 0);
+	}
+	ata_free(ata);
+	s_dma_enabled = 0;
+	if (persistence_attempts || !persistence_read_opens)
+		fail("write-protected ATA: no mutation attempts", 0, 0);
+	audit_persistence(false);
+}
+
 int main(int argc, char** argv)
 {
 	const char* path = "ata_test.img";
@@ -694,7 +794,7 @@ int main(int argc, char** argv)
 	for (round = 0; round < ROUNDS; round++)
 	{
 		ata_state_t* ata = ata_new();
-		if (!ata || ata_open(ata, path, IMAGE_SECTORS) != 0)
+		if (!ata || ata_open(ata, path, IMAGE_SECTORS, false) != 0)
 		{
 			fprintf(stderr, "  FAIL: ata_open\n");
 			return 1;
@@ -724,7 +824,7 @@ int main(int argc, char** argv)
 			return 1;
 		}
 		ata = ata_new();
-		if (!ata || ata_open(ata, path, IMAGE_SECTORS) != 0)
+		if (!ata || ata_open(ata, path, IMAGE_SECTORS, false) != 0)
 		{
 			fprintf(stderr, "  FAIL: ata_open\n");
 			return 1;
@@ -747,6 +847,7 @@ int main(int argc, char** argv)
 
 	check_dma_bounds(path);
 	check_hdd_id(path);
+	check_write_protect(path);
 	if (s_kind == HDD_IMAGE_RAW)
 	{
 		check_big_read();

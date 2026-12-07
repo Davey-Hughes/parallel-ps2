@@ -21,6 +21,9 @@ extern "C" {
  * bits 8-15 and 16-23. */
 uint32_t memcard_ecc(const uint8_t *buf);
 
+/* Fill the spare bytes of a raw page whose data is already in place. */
+void memcard_encode_page(uint8_t *page);
+
 /* Writes file_out as the raw image of the .bin image file_in, whole pages
  * only. Returns 1 on success, 0 on failure; both files are closed either
  * way. file_out is replaced whole (filestream_open_atomic), so on failure

@@ -147,7 +147,7 @@ int main(void)
 	const char* path  = "ata_ioerror.img";
 	const char* spath = "ata_ioerror_short.img";
 	ata_state_t* ata;
-	const int far = 40; /* inside the device, past the short copy */
+	const int far_lba = 40; /* inside the device, past the short copy */
 
 	if (!make_image(path, IMAGE_SECTORS) || !make_image(spath, SHORT_SECTORS))
 	{
@@ -155,7 +155,7 @@ int main(void)
 		return 1;
 	}
 	ata = ata_new();
-	if (!ata || ata_open(ata, path, IMAGE_SECTORS) != 0)
+	if (!ata || ata_open(ata, path, IMAGE_SECTORS, false) != 0)
 	{
 		fprintf(stderr, "  FAIL: ata_open\n");
 		return 1;
@@ -163,7 +163,7 @@ int main(void)
 
 	/* Reads the host cannot serve. */
 	swap_image(ata, spath, RETRO_VFS_FILE_ACCESS_READ);
-	start(ata, far, 4);
+	start(ata, far_lba, 4);
 	async_read(ata);
 	check(!data_phase, "a read the host failed started its data phase");
 	check((ata->regStatus & ATA_STAT_ERR) && (ata->regError & ATA_ERR_ECC),
@@ -172,9 +172,9 @@ int main(void)
 
 	/* And served again. */
 	swap_image(ata, path, RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING);
-	start(ata, far, 4);
+	start(ata, far_lba, 4);
 	async_read(ata);
-	check(data_phase && !(ata->regStatus & ATA_STAT_ERR) && ata_read_at(ata, 0)[0] == far + 1,
+	check(data_phase && !(ata->regStatus & ATA_STAT_ERR) && ata_read_at(ata, 0)[0] == far_lba + 1,
 			"a read after the host recovered did not complete with the sector");
 
 	/* Writes the host cannot make. */

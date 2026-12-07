@@ -33,6 +33,17 @@
 
 Pcsx2Config EmuConfig;
 struct EmuFoldersData EmuFolders;
+static bool s_persistence_allowed = true;
+
+void emu_set_persistence_allowed(bool allowed)
+{
+	s_persistence_allowed = allowed;
+}
+
+bool emu_persistence_allowed(void)
+{
+	return s_persistence_allowed;
+}
 
 void emu_config_init(Pcsx2Config* cfg)
 {

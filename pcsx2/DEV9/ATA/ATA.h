@@ -318,6 +318,7 @@ typedef struct ata_state
 	bool dmaReady;
 	bool lba48Supported;
 
+	bool readOnly;
 	bool hddSparse;
 	bool hddSparseBlockValid;
 	/* The host failed the chunk asked for; written by the IO thread
@@ -376,7 +377,7 @@ void ata_free(ata_state_t* ata);
 /* size_sectors is the configured HDD size (was EmuConfig.DEV9.
  * HddSizeSectors); the device keeps it for IDENTIFY DEVICE and the
  * access checks. Returns 0 on success. */
-int ata_open(ata_state_t* ata, const char* hddPath, uint64_t size_sectors);
+int ata_open(ata_state_t* ata, const char* hddPath, uint64_t size_sectors, bool read_only);
 void ata_close(ata_state_t* ata);
 
 /* The drive's SCE security block, what SCE_IDENTIFY_DRIVE returns: the

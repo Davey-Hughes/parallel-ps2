@@ -17,7 +17,7 @@
 #include <stdio.h>
 #include "common/Pcsx2Defs.h"
 #include "DEV9.h"
-#include "ps2/BiosTools.h"
+#include "Persistence.h"
 
 #include <compat/strl.h>
 #include <file/file_path.h>
@@ -40,31 +40,25 @@ static u8 data[PAGE_SIZE_ECC], file[CARD_SIZE_ECC];
  * happen when the PS2 side actually reprogrammed something. */
 static bool file_dirty;
 
-/* The flash image lives next to the BIOS like the NVRAM and MEC files
- * do: per-BIOS, inside the system directory, reachable through the VFS.
- * The old code fopen()'d a bare "flash.dat" - whatever directory the
- * frontend happened to be started from, invisible to the VFS and to
- * Android storage - and never wrote anything back at all. */
-static void FlashFilePath(char* out, size_t out_size)
-{
-	strlcpy(out, BiosPath, out_size);
-	path_remove_extension(out);
-	strlcat(out, ".flash", out_size);
-}
+/* Bound to the session's BIOS, including across guest resets. */
+static char s_flash_path[PCSX2_PATH_MAX];
 
 void FLASHsave(void)
 {
-	char path[PCSX2_PATH_MAX];
 	if (!file_dirty)
 		return;
-	FlashFilePath(path, sizeof(path));
-	if (filestream_write_file_atomic(path, file, CARD_SIZE_ECC))
+	if (!s_flash_path[0] || !emu_persistence_allowed())
 	{
 		file_dirty = false;
-		log_cb(RETRO_LOG_INFO, "DEV9: flash image saved to %s\n", path);
+		return;
+	}
+	if (filestream_write_file_atomic(s_flash_path, file, CARD_SIZE_ECC))
+	{
+		file_dirty = false;
+		log_cb(RETRO_LOG_INFO, "DEV9: flash image saved to %s\n", s_flash_path);
 	}
 	else
-		log_cb(RETRO_LOG_ERROR, "DEV9: failed to save flash image to %s\n", path);
+		log_cb(RETRO_LOG_ERROR, "DEV9: failed to save flash image to %s\n", s_flash_path);
 }
 
 static void xfromman_call20_calculateXors(unsigned char buffer[128], unsigned char blah[4]);
@@ -107,7 +101,7 @@ static const char* getCmdName(u32 cmd)
 	}
 }
 
-void FLASHinit(void)
+static void flash_reset_registers(void)
 {
 	id = FLASH_ID_64MBIT;
 	counter = 0;
@@ -117,32 +111,52 @@ void FLASHinit(void)
 	memset(data, 0xFF, PAGE_SIZE);
 	calculateECC(data);
 	ctrl = FLASH_PP_READY;
+}
 
-	/* A game-issued flash reset re-enters here and reloads from disk;
-	 * flush programmed pages first so the reload cannot drop them.
-	 * At boot this is a no-op (nothing is dirty yet). */
-	FLASHsave();
+void FLASHinit(void)
+{
+	s_flash_path[0] = '\0';
+	file_dirty = false;
+	cmd = (u32)-1;
+	flash_reset_registers();
+}
 
+static void flash_load_image(void)
+{
+	RFILE* fd = NULL;
+	int64_t got = 0;
+
+	if (s_flash_path[0])
 	{
-		char path[PCSX2_PATH_MAX];
-		RFILE* fd;
-		FlashFilePath(path, sizeof(path));
-		fd = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
-		/* Legacy location: a bare "flash.dat" relative to the process
-		 * working directory, from the plugin era.  Read-only migration
-		 * courtesy; new saves always go to the per-BIOS path. */
+		fd = filestream_open(s_flash_path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+		/* Legacy location: read-only migration, new saves go beside the BIOS. */
 		if (!fd)
 			fd = filestream_open("flash.dat", RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
-		if (fd)
-		{
-			if (filestream_read(fd, file, CARD_SIZE_ECC) != (int64_t)CARD_SIZE_ECC)
-				log_cb(RETRO_LOG_DEBUG, "DEV9: Reading error.\n");
-			filestream_close(fd);
-		}
-		else
-			memset(file, 0xFF, CARD_SIZE_ECC);
-		file_dirty = false;
 	}
+	if (fd)
+	{
+		got = filestream_read(fd, file, CARD_SIZE_ECC);
+		if (got != CARD_SIZE_ECC)
+			log_cb(RETRO_LOG_DEBUG, "DEV9: Reading error.\n");
+		filestream_close(fd);
+	}
+	if (got < 0)
+		got = 0;
+	if (got < CARD_SIZE_ECC)
+		memset(file + (size_t)got, 0xFF, CARD_SIZE_ECC - (size_t)got);
+	file_dirty = false;
+}
+
+void DEV9loadFlash(const char* bios_path)
+{
+	s_flash_path[0] = '\0';
+	if (bios_path && *bios_path)
+	{
+		strlcpy(s_flash_path, bios_path, sizeof(s_flash_path));
+		path_remove_extension(s_flash_path);
+		strlcat(s_flash_path, ".flash", sizeof(s_flash_path));
+	}
+	flash_load_image();
 }
 
 u32 FLASHread32(u32 addr, int size)
@@ -274,7 +288,12 @@ void FLASHwrite32(u32 addr, u32 value, int size)
 					addrbyte = 0;
 					break;
 				case SM_CMD_RESET:
-					FLASHinit();
+					flash_reset_registers();
+					if (s_flash_path[0] && emu_persistence_allowed())
+					{
+						FLASHsave();
+						flash_load_image();
+					}
 					break;
 				case SM_CMD_WRITEDATA:
 					counter = 0;
@@ -292,7 +311,7 @@ void FLASHwrite32(u32 addr, u32 value, int size)
 					ctrl &= ~FLASH_PP_READY;
 					calculateECC(data);
 					memcpy(file + (address / PAGE_SIZE) * PAGE_SIZE_ECC, data, PAGE_SIZE_ECC);
-					file_dirty = true; /* the write2file the plugin never did */
+					file_dirty = true;
 					ctrl |= FLASH_PP_READY;
 					break;
 				case SM_CMD_GETSTATUS:

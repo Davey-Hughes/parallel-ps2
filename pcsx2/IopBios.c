@@ -33,6 +33,7 @@
 #include "R5900.h" /* for g_GameStarted */
 #include "IopMem.h"
 #include "IopBios.h"
+#include "Persistence.h"
 
 #if !defined(S_ISREG) && defined(S_IFMT) && defined(S_IFREG)
 #define S_ISREG(m) (((m)&S_IFMT) == S_IFREG)
@@ -401,6 +402,10 @@ static int host_file_open(RFILE** file, const char* full_path, s32 flags)
 	char file_path[PCSX2_PATH_MAX];
 	unsigned vfs_mode;
 	RFILE* fp;
+
+	if (!emu_persistence_allowed() &&
+	    (flags & (IOP_O_WRONLY | IOP_O_APPEND | IOP_O_CREAT | IOP_O_TRUNC)))
+		return -IOP_EACCES;
 
 	host_path(file_path, sizeof(file_path), colon ? colon + 1 : full_path, 0);
 
@@ -862,6 +867,13 @@ static int ioman_lseek_HLE(void)
 	return 1;
 }
 
+static int ioman_permission_denied(void)
+{
+	v0 = -IOP_EACCES;
+	pc = ra;
+	return 1;
+}
+
 static int ioman_remove_HLE(void)
 {
 	static char full_path_raw[PCSX2_PATH_MAX];
@@ -875,6 +887,8 @@ static int ioman_remove_HLE(void)
 
 	if (!is_host(full_path))
 		return 0;
+	if (!emu_persistence_allowed())
+		return ioman_permission_denied();
 
 	colon = strchr(full_path, ':');
 	host_path(file_path, sizeof(file_path), colon ? colon + 1 : full_path, 0);
@@ -907,6 +921,8 @@ static int ioman_mkdir_HLE(void)
 
 	if (!is_host(full_path))
 		return 0;
+	if (!emu_persistence_allowed())
+		return ioman_permission_denied();
 
 	colon = strchr(full_path, ':');
 	/* NOTE: Don't allow creating the ELF directory. */
@@ -932,6 +948,8 @@ static int ioman_rmdir_HLE(void)
 
 	if (!is_host(full_path))
 		return 0;
+	if (!emu_persistence_allowed())
+		return ioman_permission_denied();
 
 	colon = strchr(full_path, ':');
 	/* NOTE: Don't allow removing the elf directory itself. */
@@ -1004,6 +1022,8 @@ static int ioman_write_HLE(void)
 	file = ioman_getfile(fd);
 	if (!file)
 		return 0;
+	if (!emu_persistence_allowed())
+		return ioman_permission_denied();
 
 	while (total < count)
 	{

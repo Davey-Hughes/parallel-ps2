@@ -39,6 +39,12 @@
 #include "CDVD/cdvd_reader.h"
 #include "CDVD/zlib_indexed.h"
 #include "CDVD/CDVDcommon.h"
+#include "Persistence.h"
+#include "../persistence_audit.h"
+
+/* The reader fixture supplies the session policy without booting a VM. */
+static bool s_persistence_allowed = true;
+bool emu_persistence_allowed(void) { return s_persistence_allowed; }
 
 #define SECTOR   2048
 #define SECTORS  512
@@ -274,6 +280,55 @@ static int write_gz_index(const char *path, s32 span, s64 size)
 	if (f && fclose(f) != 0)
 		ok = 0;
 	return ok;
+}
+
+static void check_image(const char *path, const u8 *image, const char *what);
+
+static void check_gz_persistence(const char *path, const char *idx, const u8 *image)
+{
+	static const char damaged[] = "bad quick-access index";
+	char got[sizeof(damaged) + 1];
+	FILE *f;
+	size_t len;
+
+	remove(idx);
+	s_persistence_allowed = false;
+	audit_persistence(true);
+	check_image(path, image, "gzip reader, missing index");
+	report(persistence_attempts == 0 && !path_is_valid(idx),
+		"gzip reader, missing index", "no VFS mutations and no index emitted");
+
+	f = fopen(idx, "wb");
+	if (!f)
+	{
+		report(0, "gzip reader, damaged index", "could not seed the index");
+		goto done;
+	}
+	len = fwrite(damaged, 1, sizeof(damaged), f);
+	if (fclose(f) != 0 || len != sizeof(damaged))
+	{
+		report(0, "gzip reader, damaged index", "could not seed the index");
+		goto done;
+	}
+	audit_persistence(true);
+	check_image(path, image, "gzip reader, damaged index");
+	f = fopen(idx, "rb");
+	len = f ? fread(got, 1, sizeof(got), f) : 0;
+	if (f)
+		fclose(f);
+	report(persistence_attempts == 0 && len == sizeof(damaged)
+		&& !memcmp(got, damaged, sizeof(damaged)),
+		"gzip reader, damaged index", "no VFS mutations and existing bytes preserved");
+
+	remove(idx);
+	s_persistence_allowed = true;
+	audit_persistence(true);
+	check_image(path, image, "gzip primary, missing index");
+	report(persistence_attempts > 0 && path_is_valid(idx),
+		"gzip primary, missing index", "VFS writer emitted the index");
+done:
+	audit_persistence(false);
+	s_persistence_allowed = true;
 }
 
 /* A CSO whose index runs backwards at its first frame, with 512 KB of
@@ -557,6 +612,7 @@ int main(int argc, char **argv)
 			{ 4 << 20, -1,                    "gzip, its index holding a negative size" },
 		};
 		unsigned b;
+		check_gz_persistence(gz, idx, image);
 		check_gz_extract(gz, image);
 		for (b = 0; b < sizeof(bad) / sizeof(bad[0]); b++)
 		{

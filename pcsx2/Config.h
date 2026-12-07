@@ -23,6 +23,7 @@
 #include "../common/General.h"
 #include "EmuOptions.h"
 #include "GS/GSOptionEnums.h"
+#include "Persistence.h"
 
 #ifdef __cplusplus
 extern "C" {

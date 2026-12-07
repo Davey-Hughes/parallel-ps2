@@ -29,6 +29,7 @@
 #include "../IopMem.h"
 #include "../IopHw.h"
 #include "../IopDma.h"
+#include "../Persistence.h"
 #include "../R5900.h"
 #include "../Counters.h"
 #include "../Elfheader.h"
@@ -280,14 +281,15 @@ void cdvdLoadNVRAM(void)
 	fp = filestream_open(mecfile, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
 	if (!fp || filestream_read(fp, &s_mecha_version, sizeof(s_mecha_version)) != (int64_t)sizeof(s_mecha_version))
 	{
+		const bool persist = emu_persistence_allowed();
 		s_mecha_version = DEFAULT_MECHA_VERSION;
-		log_cb(RETRO_LOG_ERROR, "Failed to open or read MEC file at %s, creating default.\n", mecfile);
+		log_cb(RETRO_LOG_ERROR, "Failed to open or read MEC file at %s, using default.\n", mecfile);
 		/* Closed before the file is replaced: Windows will not rename
 		 * over a file that is still open. */
 		if (fp)
 			filestream_close(fp);
 		fp = NULL;
-		if (cdvd_nvram_store(mecfile, &s_mecha_version, sizeof(s_mecha_version)) < 0)
+		if (persist && cdvd_nvram_store(mecfile, &s_mecha_version, sizeof(s_mecha_version)) < 0)
 			log_cb(RETRO_LOG_ERROR, "Failed to write MEC file. Check your BIOS setup/permission settings.\n");
 	}
 	if (fp)
@@ -297,6 +299,8 @@ void cdvdLoadNVRAM(void)
 void cdvdSaveNVRAM(void)
 {
 	char nvmfile[PCSX2_PATH_MAX];
+	if (!emu_persistence_allowed())
+		return;
 	cdvdBiosSiblingPath(nvmfile, sizeof(nvmfile), "nvm");
 	switch (cdvd_nvram_store(nvmfile, s_nvram, NVRAM_SIZE))
 	{

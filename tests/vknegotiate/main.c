@@ -1344,6 +1344,23 @@ static bool vn_environment(unsigned cmd, void* data)
 	struct retro_variable* var;
 	switch (cmd)
 	{
+#ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
+		case RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE:
+		{
+			const char* instance = getenv("VN_SAVE_INSTANCE");
+			struct retro_save_frontend_interface* save = (struct retro_save_frontend_interface*)data;
+			if (!instance)
+				return false;
+			if (!strcmp(instance, "primary"))
+				save->instance = RETRO_SAVE_INSTANCE_PRIMARY;
+			else if (!strcmp(instance, "secondary"))
+				save->instance = RETRO_SAVE_INSTANCE_SECONDARY;
+			else
+				return false;
+			printf("  Save API instance: %s\n", instance);
+			return true;
+		}
+#endif
 		/* VN_RUNAHEAD: the states taken and loaded around each retro_run
 		 * stay in this instance, as RetroArch's single-instance runahead
 		 * says. */
@@ -1402,6 +1419,8 @@ static bool vn_environment(unsigned cmd, void* data)
 			return true;
 		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
 			*(bool*)data = vn_options_at_run() && s_run == vn_options_at_run();
+			if (*(bool*)data && getenv("VN_SAVE_INSTANCE"))
+				printf("  options refreshed at run %u\n", s_run);
 			return true;
 		default:
 			return false;
@@ -1981,6 +2000,11 @@ int main(int argc, char** argv)
 #ifdef VN_ALLOC_COUNT
 	vn_alloc_poison = getenv("VN_POISON_ALLOCS") != NULL;
 #endif
+	if (getenv("VN_SAVE_INSTANCE"))
+	{
+		puts("saveapi cache audit begin");
+		fflush(stdout);
+	}
 	h = vn_dlopen(argv[1]);
 	if (!h)
 		VN_FAIL("cannot load %s", argv[1]);
@@ -2410,6 +2434,8 @@ int main(int argc, char** argv)
 				}
 			}
 		}
+		else if (getenv("VN_SAVE_INSTANCE"))
+			VN_FAIL("Save API audit could not round-trip a %lu-byte state", (unsigned long)size);
 		else
 			printf("  savestate: not available (%u bytes)\n", (unsigned)size);
 		free(state);
@@ -2424,7 +2450,11 @@ int main(int argc, char** argv)
 teardown:
 	/* RetroArch's order (core_unload_game): context, content, device. */
 	if (s_hw.context_destroy)
+	{
 		s_hw.context_destroy();
+		if (getenv("VN_SAVE_INSTANCE"))
+			puts("  Save API audit: context destroyed");
+	}
 	unload_game();
 	if (s_iface->destroy_device)
 		s_iface->destroy_device();

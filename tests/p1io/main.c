@@ -20,6 +20,8 @@
 #include "FireWire/p1io.h"
 #include "FireWire/py1desc.h"
 #include "DEV9/ATA/HddImage.h"
+#include "Persistence.h"
+#include "../persistence_audit.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -27,6 +29,8 @@
 #include <string.h>
 
 static int s_bad;
+static bool persistence_allowed = true;
+bool emu_persistence_allowed(void) { return persistence_allowed; }
 
 static void check(int ok, const char* what)
 {
@@ -104,9 +108,10 @@ int hdd_image_kind(const char* path)
 	(void)path;
 	return HDD_IMAGE_RAW;
 }
-hdd_image_t* hdd_image_open(const char* path)
+hdd_image_t* hdd_image_open(const char* path, bool read_only)
 {
 	(void)path;
+	(void)read_only;
 	return NULL;
 }
 void hdd_image_close(hdd_image_t* img)
@@ -615,6 +620,15 @@ static void make_hdd(const char* path, u8** pattern)
 
 static p1io* s_board;
 
+static void board_attach(const py1_desc* d)
+{
+	s_board = p1io_create(d, input_source);
+	FWsetDevice(p1io_device(s_board));
+	FWopen();
+	FWreset();
+	drain_all();
+}
+
 static void board_open(int mode)
 {
 	py1_desc d;
@@ -623,11 +637,7 @@ static void board_open(int mode)
 	strcpy(d.bbsram, tmp_path("bbsram.bin"));
 	strcpy(d.bootrom, tmp_path("bootrom.bin"));
 	d.io_mode = mode;
-	s_board = p1io_create(&d, input_source);
-	FWsetDevice(p1io_device(s_board));
-	FWopen();
-	FWreset();
-	drain_all();
+	board_attach(&d);
 }
 
 static void board_close(void)
@@ -772,6 +782,80 @@ static void test_board_storage(const u8* hdd)
 	board_close();
 }
 
+static void test_protected_storage(int cf)
+{
+	static const char hdd_desc[] = "[Game]\nHddImagePath=protected.img\n";
+	static const char cf_desc[] = "[Game]\nCfImagePath=protected.img\n";
+	const u32 op = cf ? 0x390 : 0x3a0;
+	const u32 status = cf ? 0x50000 : 0x60000;
+	u32 cmd[4] = { 0, 0, 2, 0x10000 };
+	u32 st;
+	py1_desc d;
+	u8* want;
+	void *before = NULL, *after = NULL;
+	int64_t len, after_len;
+	int i;
+
+	printf("the write-protected board's %s\n", cf ? "FAT-backed CF file" : "raw HDD");
+	if (cf)
+		want = make_fat(tmp_path("protected.img"), 12, 0, 2048);
+	else
+		make_hdd(tmp_path("protected.img"), &want);
+	if (!filestream_read_file(tmp_path("protected.img"), &before, &len) ||
+		!py1_parse(cf ? cf_desc : hdd_desc,
+		cf ? sizeof(cf_desc) - 1 : sizeof(hdd_desc) - 1, s_dir, &d))
+	{
+		check(0, "prepare board storage descriptor and backing file");
+		goto done;
+	}
+	persistence_allowed = false;
+	audit_persistence(true);
+	for (i = 0; i < 2; i++)
+	{
+		board_attach(&d);
+		memset(iopMem->Main + 0x10000, 0xce, 1024);
+		cmd[0] = 2;
+		COUNT_BEGIN();
+		if (i == 0)
+		{
+			send_block(0xfffe, op, cmd, 4);
+			check(FWread32(ACK_STAT) >> 28 == 1, "protected unbuffered write completes FireWire transport");
+		}
+		else
+		{
+			unsigned j;
+			FWwrite32(INTR0, 1u << 9);
+			FWwrite32(PHT0 + 0x08, 0xfffe);
+			FWwrite32(PHT0 + 0x0c, op);
+			FWwrite32(PHT0 + 0x10, sizeof(cmd));
+			FWwrite32(PHT0, 1u << 16);
+			for (j = 0; j < sizeof(cmd) / sizeof(cmd[0]); j++)
+				FWwrite32(DBUF_TX0, cmd[j]);
+			check(FWread32(INTR0) & (1u << 9), "protected PHT write completes FireWire transport");
+		}
+		COUNT_CHECK("rejecting a protected write needs no transfer buffer");
+		check(drain_status(status, &st) && st == bswap(0xffffffe2u),
+			"guest write replies with IOP -EROFS on the storage status offset");
+		cmd[0] = 0;
+		send_block(0xfffe, op, cmd, 4);
+		check(!memcmp(iopMem->Main + 0x10000, want, 1024), "guest read returns existing sectors after rejected write");
+		psxRegs.cycle += 10000000;
+		FWinterrupt();
+		drain_all();
+		board_close();
+	}
+	check(!persistence_attempts && persistence_read_opens == 2, "lazy open, guest I/O, close and reopen make no mutation attempts");
+	audit_persistence(false);
+	persistence_allowed = true;
+	check(filestream_read_file(d.hdd_image[0] ? d.hdd_image : d.cf_image, &after, &after_len) &&
+		len == after_len && !memcmp(before, after, (size_t)len), "descriptor backing file stays byte-identical");
+done:
+	free(before);
+	free(after);
+	remove(tmp_path("protected.img"));
+	free(want);
+}
+
 static void test_board_memories(void)
 {
 	u32 cmd[8], st = 0, rx[8];
@@ -822,6 +906,98 @@ static void test_board_memories(void)
 		check(found, "the internal Dallas key: family 0x14");
 	}
 	board_close();
+}
+
+static int board_fixture(const char* path, size_t size, bool create)
+{
+	/* Zero bytes also supply a valid Dallas serial CRC. */
+	static const u8 zeros[0x10000];
+	FILE* f = fopen(path, create ? "wb" : "rb");
+	int ok;
+	if (!f)
+		return 0;
+	if (create)
+		ok = fwrite(zeros, 1, size, f) == size;
+	else
+	{
+		size_t i;
+		ok = 1;
+		for (i = 0; i < size && ok; i++)
+			ok = fgetc(f) == zeros[i];
+		ok = ok && fgetc(f) == EOF && !ferror(f);
+	}
+	return fclose(f) == 0 && ok;
+}
+
+static void transient_board_write(u32 op, u32 status, u32 subop, u32 offset, u32 expected)
+{
+	static const char bytes[] = "live board data";
+	u32 params[5] = {0};
+	u32 result = 0;
+	u32* write = params + (op == 0x120);
+	u32 count = op == 0x120 ? 5 : 4;
+	memcpy(iopMem->Main + 0x40000, bytes, sizeof(bytes));
+	memset(iopMem->Main + 0x41000, 0, sizeof(bytes));
+	params[0] = subop;
+	write[1] = offset;
+	write[2] = sizeof(bytes);
+	write[3] = 0x40000;
+	send_block(0xfffe, op, params, count);
+	check(drain_status(status, &result) && result == expected, "transient board write returns guest success");
+	params[0] = subop - 1;
+	write[3] = 0x41000;
+	send_block(0xfffe, op, params, count);
+	check(drain_status(status, &result) && result == expected &&
+		!memcmp(iopMem->Main + 0x41000, bytes, sizeof(bytes)), "transient board data reads back in RAM");
+}
+
+static void test_transient_board(bool existing)
+{
+	py1_desc d;
+	printf("the transient board's %s files\n", existing ? "existing" : "absent");
+	memset(&d, 0, sizeof(d));
+	strcpy(d.bootrom, tmp_path(existing ? "old-rom.bin" : "missing/rom.bin"));
+	strcpy(d.bbsram, tmp_path(existing ? "old-sram.bin" : "missing/sram.bin"));
+	strcpy(d.dongle[0], tmp_path(existing ? "old-key.bin" : "missing/key.bin"));
+	if (existing)
+	{
+		check(board_fixture(d.bootrom, 0x10000, true), "create a legacy-sized boot ROM");
+		check(board_fixture(d.bbsram, 0x2000, true), "create a BBSRAM image");
+		check(board_fixture(d.dongle[0], 40, true), "create a Dallas key");
+	}
+	persistence_allowed = false;
+	audit_persistence(true);
+	board_attach(&d);
+	check(!persistence_attempts, "boot ROM and BBSRAM startup make no persistence attempt");
+	/* If an immediate write is attempted, leave it dirty for the destroy test. */
+	persistence_reject_writes = true;
+	persistence_attempts = 0;
+	transient_board_write(0x140, 0x80000, 1, 0x100, 0);
+	check(!persistence_attempts, "BBSRAM write makes no persistence attempt");
+	persistence_attempts = 0;
+	transient_board_write(0x150, 0x90000, 1, 0x100, 0x41000000);
+	check(!persistence_attempts, "boot ROM write makes no persistence attempt");
+	persistence_attempts = 0;
+	transient_board_write(0x120, 0x10000, 2, 0, 0);
+	check(!persistence_attempts, "Dallas write makes no persistence attempt");
+	persistence_attempts = 0;
+	persistence_reject_writes = false;
+	board_close();
+	check(!persistence_attempts, "board destroy makes no persistence attempt");
+	if (existing)
+	{
+		check(board_fixture(d.bootrom, 0x10000, false), "legacy boot ROM stays byte-identical");
+		check(board_fixture(d.bbsram, 0x2000, false), "BBSRAM file stays byte-identical");
+		check(board_fixture(d.dongle[0], 40, false), "Dallas file stays byte-identical");
+	}
+	else
+	{
+		check(!path_is_directory(tmp_path("missing")), "board save directory stays absent");
+		check(!path_is_valid(d.bootrom) && !path_is_valid(d.bbsram) && !path_is_valid(d.dongle[0]),
+			"boot ROM, BBSRAM and Dallas files stay absent");
+	}
+	audit_persistence(false);
+	persistence_allowed = true;
 }
 
 static void test_board_panel(void)
@@ -1046,7 +1222,11 @@ int main(void)
 	test_desc();
 	make_hdd(tmp_path("hdd.img"), &hdd);
 	test_board_storage(hdd);
+	test_protected_storage(0);
+	test_protected_storage(1);
 	test_board_memories();
+	test_transient_board(false);
+	test_transient_board(true);
 	test_board_panel();
 	test_board_sound();
 	test_board_state();
