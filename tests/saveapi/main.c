@@ -79,6 +79,14 @@ static unsigned s_sets;
 static char s_save_dir[1100];
 static retro_save_can_snapshot_t s_can_snapshot;
 
+enum sa_cards_case
+{
+	SA_ORDINARY, SA_PYTHON1, SA_PYTHON1_DONGLE, SA_MULTITAP, SA_PARTIAL
+};
+static enum sa_cards_case s_card_case;
+static char s_accepted_path[1100];
+static bool s_multitap_queried;
+
 static sa_fn sa_sym(sa_handle handle, const char* name)
 {
 #ifdef _WIN32
@@ -125,11 +133,18 @@ static void sa_marker(const char* event)
 	fflush(stdout);
 }
 
+static unsigned sa_first_card(void)
+{
+	return s_shared_cards && s_card_case == SA_PYTHON1_DONGLE ? 1 : 0;
+}
+
 static bool sa_check_items(const struct retro_save_interface* save)
 {
 	unsigned i;
+	const unsigned first = sa_first_card();
+	const unsigned count = s_shared_cards ? 2 - first : 1;
 	if (!save || save->interface_version != RETRO_SAVE_INTERFACE_VERSION ||
-		save->num_items != (s_shared_cards ? 2u : 1u) ||
+		save->num_items != count ||
 		save->item_size != sizeof(struct retro_save_item) || !save->items ||
 		!save->can_snapshot || save->request || save->get_result ||
 		save->get_generation || save->loaded || save->legacy_load || save->redirect ||
@@ -139,9 +154,10 @@ static bool sa_check_items(const struct retro_save_interface* save)
 	for (i = 0; i < save->num_items; i++)
 	{
 		const struct retro_save_item* item = &save->items[i];
+		const bool slot2 = i + first == 1;
 		const char* path = !s_shared_cards ? "derived.name.ps2" :
-			i ? "pcsx2/memcards/Mcd002.ps2" : "pcsx2/memcards/Mcd001.ps2";
-		if (!item->id || strcmp(item->id, i ? "card2" : "card1") ||
+			slot2 ? "pcsx2/memcards/Mcd002.ps2" : "pcsx2/memcards/Mcd001.ps2";
+		if (!item->id || strcmp(item->id, slot2 ? "card2" : "card1") ||
 			!item->path || strcmp(item->path, path) ||
 			item->root != (s_shared_cards ? RETRO_SAVE_ROOT_SYSTEM_DIR : RETRO_SAVE_ROOT_SAVE_DIR) ||
 			item->scope != (s_shared_cards ? RETRO_SAVE_SCOPE_SHARED : RETRO_SAVE_SCOPE_CONTENT) ||
@@ -151,11 +167,28 @@ static bool sa_check_items(const struct retro_save_interface* save)
 			item->state_relation != RETRO_SAVE_STATE_NOT_IN_STATE ||
 			item->flags != (s_clear_flags ? 0 : RETRO_SAVE_FLAG_UNLOAD_WRITES) ||
 			item->role != RETRO_SAVE_ROLE_PROGRESS || item->write_timing != RETRO_SAVE_WRITE_THROUGH ||
-			!item->format || strcmp(item->format, i ? "psx:card" : "ps2:card") ||
+			!item->format || strcmp(item->format, slot2 ? "psx:card" : "ps2:card") ||
 			save->can_snapshot(i))
 			return false;
 	}
-	return !s_shared_cards || strcmp(save->items[0].scope_key, save->items[1].scope_key) != 0;
+	return count != 2 || strcmp(save->items[0].scope_key, save->items[1].scope_key) != 0;
+}
+
+/* In the partial case the frontend keeps only submitted index 1. As in
+ * the API, the original indices still address paths; omitted ones have none. */
+static size_t RETRO_CALLCONV sa_partial_path(unsigned item, char* buf, size_t len)
+{
+	size_t size;
+	if (item != 1 || !s_accepted_path[0])
+		return 0;
+	size = strlen(s_accepted_path);
+	if (len)
+	{
+		const size_t n = size < len ? size : len - 1;
+		memcpy(buf, s_accepted_path, n);
+		buf[n] = '\0';
+	}
+	return size;
 }
 
 static bool sa_environment(unsigned cmd, void* data)
@@ -196,6 +229,8 @@ static bool sa_environment(unsigned cmd, void* data)
 				save->item_flags = 0;
 			if (s_clear_storage)
 				save->storage_kinds = 0;
+			if (s_card_case == SA_PARTIAL)
+				save->get_path = sa_partial_path;
 			return s_case->supported;
 		case RETRO_ENVIRONMENT_SET_SAVE_INTERFACE:
 			s_sets++;
@@ -208,7 +243,11 @@ static bool sa_environment(unsigned cmd, void* data)
 				if (!sa_check_items(iface))
 					s_bad_set = true;
 				else if (!s_refuse_set)
+				{
 					s_can_snapshot = iface->can_snapshot;
+					if (s_card_case == SA_PARTIAL)
+						sprintf(s_accepted_path, "%s/%s", s_system_dir, iface->items[1].path);
+				}
 			}
 			return !s_refuse_set;
 		case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
@@ -241,6 +280,11 @@ static bool sa_environment(unsigned cmd, void* data)
 				var->value = "disabled";
 			else if (!strcmp(var->key, "pcsx2_shared_memory_cards"))
 				var->value = !s_test_cards || s_shared_cards ? "enabled" : "disabled";
+			else if (!strcmp(var->key, "pcsx2_multitap") && s_card_case == SA_MULTITAP)
+			{
+				s_multitap_queried = true;
+				var->value = "port 1";
+			}
 			return var->value != NULL;
 		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
 			*(bool*)data = false;
@@ -397,14 +441,17 @@ static bool sa_image_is(const char* path, int byte, unsigned size)
 }
 
 static bool test_card_descriptors(const struct sa_core* core, const char* scratch,
-	const struct sa_case* test, bool shared, bool refuse, bool clear_flags, bool clear_storage)
+	const struct sa_case* test, bool shared, bool refuse, bool clear_flags, bool clear_storage,
+	enum sa_cards_case card_case)
 {
-	char disc[1100], card1[1200], card2[1200];
+	char disc[1100], card1[1200], card2[1200], special[1100];
 	struct retro_game_info info;
 	bool loaded, ok;
-	unsigned i;
-	const unsigned count = shared ? 2 : 1;
-	const unsigned expected_sets = test->supported && !clear_storage ? 1 : 0;
+	unsigned i, count;
+	const bool python = card_case == SA_PYTHON1 || card_case == SA_PYTHON1_DONGLE;
+	const bool dongle = card_case == SA_PYTHON1_DONGLE;
+	const bool persist = test->allow_dirs;
+	const unsigned expected_sets = test->supported && persist && !clear_storage ? 1 : 0;
 
 	s_case = test;
 	s_test_cards = true;
@@ -412,14 +459,38 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 	s_refuse_set = refuse;
 	s_clear_flags = clear_flags;
 	s_clear_storage = clear_storage;
+	s_card_case = card_case;
+	s_accepted_path[0] = '\0';
+	s_multitap_queried = false;
 	s_can_snapshot = NULL;
 	s_gets = s_sets = s_frames = 0;
 	s_bad_get = s_bad_set = false;
+	count = shared ? 2 - sa_first_card() : 1;
 	sprintf(s_system_dir, "%s/%s", scratch, test->name);
 	sprintf(s_save_dir, "%s/saves", s_system_dir);
-	sprintf(disc, "%s/derived.name.iso", s_system_dir);
+	sprintf(disc, "%s/derived.name.%s", s_system_dir, python ? "py1" : "iso");
 	if (sa_mkdir(s_system_dir) || !sa_prepare_boot(s_system_dir) ||
-		sa_mkdir(s_save_dir) || !sa_write_image(disc, 0, 64))
+		sa_mkdir(s_save_dir))
+		goto setup_failed;
+	if (python)
+	{
+		FILE* f;
+		bool written;
+		sprintf(special, "%s/board.img", s_system_dir);
+		if (!sa_write_image(special, 0, 64))
+			goto setup_failed;
+		sprintf(special, "%s/arcade.bin", s_system_dir);
+		if (dongle && !sa_write_image(special, 0xa5, 8))
+			goto setup_failed;
+		f = fopen(disc, "wb");
+		if (!f)
+			goto setup_failed;
+		written = fputs("[Game]\nCfImagePath=board.img\n", f) >= 0 &&
+			(!dongle || fputs("MemoryCardDonglePath=arcade.bin\n", f) >= 0);
+		if (fclose(f) || !written)
+			goto setup_failed;
+	}
+	else if (!sa_write_image(disc, 0, 64))
 		goto setup_failed;
 	if (shared)
 	{
@@ -430,18 +501,44 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 		sprintf(card2, "%s/pcsx2/memcards/Mcd002.ps2", s_system_dir);
 		if (!sa_write_image(card2, 0xa5, 64))
 			goto setup_failed;
+		if (card_case == SA_PARTIAL && !sa_write_image(card1, 0xff, 8 * 528))
+			goto setup_failed;
+		if (card_case == SA_MULTITAP)
+		{
+			sprintf(special, "%s/pcsx2/memcards/Mcd-Multitap1-Slot02.ps2", s_system_dir);
+			if (!sa_write_image(special, 0x36, 64))
+				goto setup_failed;
+		}
 	}
 	else
 		sprintf(card1, "%s/derived.name.ps2", s_save_dir);
 	memset(&info, 0, sizeof(info));
 	info.path = disc;
+	sa_marker("BEGIN");
 	core->init();
 	s_loading = true;
 	loaded = core->load(&info);
 	s_loading = false;
+	sa_marker("LOADED");
 	ok = loaded && s_gets == 1 && !s_bad_get && !s_bad_set && s_sets == expected_sets;
 	if (loaded)
 	{
+		if (dongle)
+		{
+			struct stat st;
+			sprintf(special, "%s/arcade.binx", s_system_dir);
+			ok = (stat(special, &st) == 0) == shared && ok;
+		}
+		if (card_case == SA_PARTIAL)
+		{
+			char resolved[1200];
+			ok = !sa_partial_path(0, resolved, sizeof(resolved)) && ok;
+			if (persist)
+				ok = sa_partial_path(1, resolved, sizeof(resolved)) == strlen(card2) &&
+					!strcmp(resolved, card2) && ok;
+			else
+				ok = !sa_partial_path(1, resolved, sizeof(resolved)) && ok;
+		}
 		core->run();
 		if (s_can_snapshot)
 			for (i = 0; i < count; i++)
@@ -450,7 +547,15 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 		if (s_can_snapshot)
 			for (i = 0; i < count; i++)
 				ok = s_can_snapshot(i) && ok;
-		ok = sa_image_is(card1, 0xff, 8 * 1081344) && ok;
+		if (dongle)
+		{
+			sprintf(special, "%s/arcade.bin", s_system_dir);
+			ok = sa_image_is(special, 0xa5, 8 * 2048) && ok;
+		}
+		if (card_case == SA_MULTITAP)
+			ok = s_multitap_queried && sa_image_is(special, 0x36, 0x20000) && ok;
+		if (!(dongle && shared))
+			ok = sa_image_is(card1, 0xff, 8 * 1081344) && ok;
 		if (shared)
 			ok = sa_image_is(card2, 0xa5, 0x20000) && ok;
 		else
@@ -461,6 +566,7 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 		}
 	}
 	core->deinit();
+	sa_marker("END");
 	printf("%s %s: %u SET (expected %u), bad SET %u, loaded %u, frames %u\n",
 		ok ? "ok" : "FAIL", test->name, s_sets, expected_sets, (unsigned)s_bad_set,
 		(unsigned)loaded, s_frames);
@@ -485,6 +591,19 @@ int main(int argc, char** argv)
 		{ "cards-no-flags", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
 		{ "cards-no-storage", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
 		{ "cards-legacy", RETRO_SAVE_INSTANCE_SECONDARY, false, false, true }
+	};
+	static const struct
+	{
+		struct sa_case test;
+		enum sa_cards_case card_case;
+		bool shared;
+	} special[] = {
+		{ { "cards-python1-ordinary", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true }, SA_PYTHON1, true },
+		{ { "cards-python1-dongle", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true }, SA_PYTHON1_DONGLE, true },
+		{ { "cards-python1-per-game", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true }, SA_PYTHON1_DONGLE, false },
+		{ { "cards-multitap", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true }, SA_MULTITAP, true },
+		{ { "cards-partial", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true }, SA_PARTIAL, true },
+		{ { "cards-partial-secondary", RETRO_SAVE_INSTANCE_SECONDARY, true, false, false }, SA_PARTIAL, true }
 	};
 	struct sa_core core;
 	sa_handle handle;
@@ -541,7 +660,11 @@ int main(int argc, char** argv)
 		if (!test_instance_startup(&core, argv[2], &reuse[i], true))
 			ok = false;
 	for (i = 0; i < sizeof(descriptor) / sizeof(descriptor[0]); i++)
-		if (!test_card_descriptors(&core, argv[2], &descriptor[i], i != 1, i == 2, i == 3, i == 4))
+		if (!test_card_descriptors(&core, argv[2], &descriptor[i], i != 1, i == 2, i == 3, i == 4, SA_ORDINARY))
+			ok = false;
+	for (i = 0; i < sizeof(special) / sizeof(special[0]); i++)
+		if (!test_card_descriptors(&core, argv[2], &special[i].test, special[i].shared,
+				false, false, false, special[i].card_case))
 			ok = false;
 	if (ok)
 		puts("saveapi: startup, resident-core reuse and card descriptors passed");

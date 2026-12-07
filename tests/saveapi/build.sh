@@ -90,4 +90,37 @@ for mode in primary secondary read-only unknown legacy; do
 		}
 	' "$TRACE" || audit_status=1
 done
+
+# Both mounted paths remain core-owned even when the frontend keeps only
+# one item. A new secondary load mounts the same setup read-only and
+# submits no items, as checked by the C fixture.
+for mode in cards-partial cards-partial-secondary; do
+	case "$mode" in
+		cards-partial) access=O_RDWR ;;
+		*)             access=O_RDONLY ;;
+	esac
+	awk -v mode="$mode" -v root="$SCRATCH/$mode/pcsx2/memcards/" -v access="$access" '
+		index($0, "write(1, \"saveapi BEGIN " mode "\\n\"") { begin = NR }
+		index($0, "write(1, \"saveapi LOADED " mode "\\n\"") { loaded = NR }
+		index($0, "write(1, \"saveapi END " mode "\\n\"") { end = NR }
+		begin && !end && index($0, "\"" root "Mcd00") {
+			if (!loaded && $0 ~ / (open|openat)\(/ && index($0, access)) {
+				if (index($0, root "Mcd001.ps2\""))
+					first++
+				if (index($0, root "Mcd002.ps2\""))
+					second++
+			}
+			if (access == "O_RDONLY" &&
+			    ($0 ~ / (creat|rename|renameat|renameat2|unlink|unlinkat|truncate)\(/ ||
+			    ($0 ~ / (open|openat)\(/ && $0 ~ /O_(CREAT|TRUNC|WRONLY|RDWR)/)))
+				mutations++
+		}
+		END {
+			printf "audit %s: %s card1 %u, card2 %u, disallowed mutations %u\n",
+				mode, access, first, second, mutations
+			if (!begin || !loaded || !end || !first || !second || mutations)
+				exit 1
+		}
+	' "$TRACE" || audit_status=1
+done
 [ "$test_status" -eq 0 ] && [ "$audit_status" -eq 0 ]

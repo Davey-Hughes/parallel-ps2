@@ -82,9 +82,8 @@ static int64_t RETRO_CALLCONV card_read(struct retro_vfs_file_handle* handle, vo
 
 static void test_transient_card(const char* scratch, const char* mode, bool persist)
 {
-	static const char* const names[] = { "ps2.ps2", "ps1.ps2", "arcade.bin", "unreadable.bin" };
-	static const u8 id[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-	static u8 ps2[2 * 8448], ps1[0x20000], noecc[32 * 512];
+	static const char* const names[] = { "ps2.ps2", "ps1.ps2", "optional.ps2", "unreadable.bin" };
+	static u8 ps2[2 * 8448], ps1[0x20000], optional[2 * 8448];
 	u8 page[528], ps1_page[128], got[528];
 	McdSizeInfo size;
 	std::string dir = std::string(scratch) + "/" + mode;
@@ -96,14 +95,13 @@ static void test_transient_card(const char* scratch, const char* mode, bool pers
 	check(path_mkdir((dir + "/" + names[3]).c_str()), "set up a directory in place of a card file");
 	memset(ps2, 0xa5, sizeof(ps2));
 	memset(ps1, 0xa5, sizeof(ps1));
-	memset(noecc, 0xa5, sizeof(noecc));
+	memset(optional, 0xa5, sizeof(optional));
 	put(dir.c_str(), names[0], ps2, sizeof(ps2));
 	put(dir.c_str(), names[1], ps1, sizeof(ps1));
-	put(dir.c_str(), names[2], noecc, sizeof(noecc));
-	put(dir.c_str(), "key.dat", id, sizeof(id));
+	put(dir.c_str(), names[2], optional, sizeof(optional));
 	check(matches(dir + "/" + names[0], ps2, sizeof(ps2)) &&
 		matches(dir + "/" + names[1], ps1, sizeof(ps1)) &&
-		matches(dir + "/" + names[2], noecc, sizeof(noecc)), "seed exact card bytes");
+		matches(dir + "/" + names[2], optional, sizeof(optional)), "seed exact card bytes");
 
 	emu_config_init(&EmuConfig);
 	strcpy(EmuFolders.MemoryCards, dir.c_str());
@@ -125,7 +123,6 @@ static void test_transient_card(const char* scratch, const char* mode, bool pers
 		vfs.read = card_read;
 		filestream_vfs_init(&vfs_info);
 	}
-	FileMcd_SetIdPath(2, (dir + "/key.dat").c_str());
 	emu_set_persistence_allowed(persist);
 	FileMcd_EmuOpen();
 
@@ -154,18 +151,13 @@ static void test_transient_card(const char* scratch, const char* mode, bool pers
 
 	if (!persist)
 	{
-		const u8* mg = FileMcd_GetMagicGateId(0, 1);
 		FileMcd_GetSizeInfo(0, 1, &size);
 		check(FileMcd_IsPresent(0, 1) && size.McdSizeInSectors == 32 &&
-			mg && memcmp(mg, id, sizeof(id)) == 0, "multitap arcade card and named ID are mounted");
-		check(FileMcd_Read(0, 1, got, 0, sizeof(got)) &&
-			got[0] == 0xa5 && got[511] == 0xa5 && got[512] == 0x77 &&
-			got[513] == 0x7f && got[514] == 0x7f && got[527] == 0,
-			"ECC-less input is read with encoded spare bytes");
+			FileMcd_Read(0, 1, got, 0, sizeof(got)) && got[0] == 0xa5,
+			"optional multitap card is mounted");
 		check(FileMcd_EraseBlock(0, 1, 0) && FileMcd_Save(0, 1, page, 0, sizeof(page)) &&
 			FileMcd_Read(0, 1, got, 0, sizeof(got)) && memcmp(got, page, sizeof(page)) == 0,
-			"arcade card changes in RAM");
-		check(!path_is_valid((dir + "/arcade.binx").c_str()), "no working .binx while playing");
+			"optional multitap card changes in RAM");
 		check(!FileMcd_IsPresent(0, 2) && !FileMcd_GetCRC(0, 2),
 			"a directory is not mounted as a blank card");
 		check(short_read_seen && !FileMcd_IsPresent(1, 1) && !FileMcd_GetCRC(1, 1) &&
@@ -191,14 +183,63 @@ static void test_transient_card(const char* scratch, const char* mode, bool pers
 	}
 	check(matches(dir + "/" + names[0], ps2, sizeof(ps2)), "PS2 file and checksum after close");
 	check(matches(dir + "/" + names[1], ps1, sizeof(ps1)), "PS1 file after close");
-	check(matches(dir + "/" + names[2], noecc, sizeof(noecc)), "arcade ECC-less file after close");
-	check(!path_is_valid((dir + "/arcade.binx").c_str()) &&
-		!path_is_valid((dir + "/arcade.binx.tmp").c_str()) &&
-		!path_is_valid((missing + ".tmp").c_str()) && !path_is_valid(missing.c_str()),
-		"no staging or missing primary path after close");
+	check(matches(dir + "/" + names[2], optional, sizeof(optional)), "optional multitap file after close");
+	check(!path_is_valid((missing + ".tmp").c_str()) && !path_is_valid(missing.c_str()),
+		"no temp or missing primary path after close");
 	check(!FileMcd_IsPresent(0, 0) && !FileMcd_IsPresent(0, 3) &&
 		!FileMcd_GetCRC(0, 0), "close releases card presence and checksum");
-	FileMcd_SetIdPath(2, NULL);
+}
+
+static void test_arcade_card(const char* dir, const u8* id, bool persist)
+{
+	static u8 card[32 * 512];
+	u8 page[528], got[528];
+	const std::string path = std::string(dir) + "/card.bin";
+	const std::string id_path = std::string(dir) + "/key.dat";
+
+	check(path_mkdir(dir), "create arcade fixture directory");
+	memset(card, 0xa5, sizeof(card));
+	put(dir, "card.bin", card, sizeof(card));
+	put(dir, "key.dat", id, 8);
+	emu_config_init(&EmuConfig);
+	strcpy(EmuFolders.MemoryCards, "/nonexistent");
+	strcpy(EmuConfig.Mcd[0].Filename, path.c_str());
+	EmuConfig.Mcd[1].Enabled = false;
+	FileMcd_SetIdPath(0, id_path.c_str());
+	emu_set_persistence_allowed(persist);
+	FileMcd_EmuOpen();
+	const u8* mg = FileMcd_GetMagicGateId(0, 0);
+	check(FileMcd_IsPresent(0, 0) && mg && memcmp(mg, id, 8) == 0,
+		"absolute arcade slot 1 path and named ID are mounted");
+	check(path_is_valid((path + "x").c_str()) == persist, "only legacy opens a working .binx");
+	check(FileMcd_Read(0, 0, got, 0, sizeof(got)) &&
+		got[0] == 0xa5 && got[511] == 0xa5 && got[512] == 0x77 &&
+		got[513] == 0x7f && got[514] == 0x7f && got[527] == 0,
+		"ECC-less input is read with encoded spare bytes");
+	memset(page, 0x3c, sizeof(page));
+	check(FileMcd_EraseBlock(0, 0, 0) && FileMcd_Save(0, 0, page, 0, sizeof(page)) &&
+		FileMcd_Read(0, 0, got, 0, sizeof(got)) && memcmp(got, page, sizeof(page)) == 0,
+		"arcade card erase/write/readback");
+	const u64 checksum = FileMcd_GetCRC(0, 0);
+	FileMcd_EmuClose();
+	if (persist)
+	{
+		memset(card, 0xff, 16 * 512);
+		memcpy(card, page, 512);
+		memcpy(card + 512, &checksum, sizeof(checksum));
+	}
+	check(matches(path, card, sizeof(card)), persist ?
+		"legacy .bin round-trip persists the guest page" : "transient arcade .bin is unchanged");
+	check(!path_is_valid((path + "x").c_str()) && !path_is_valid((path + "x.tmp").c_str()),
+		"no arcade staging or temp after close");
+	if (persist)
+	{
+		FileMcd_EmuOpen();
+		check(FileMcd_Read(0, 0, got, 0, 512) && memcmp(got, page, 512) == 0,
+			"legacy .bin remount reads the persisted guest page");
+		FileMcd_EmuClose();
+	}
+	FileMcd_SetIdPath(0, NULL);
 }
 
 int main(int argc, char** argv)
@@ -224,32 +265,11 @@ int main(int argc, char** argv)
 	open_cards(dir);
 	check(FileMcd_GetMagicGateId(0, 0) == NULL, "a .id file of 7 bytes is ignored");
 
-	/* A Python 1 game names its card by its whole path, somewhere other
-	 * than the cards' folder, and its ID file by a name of its own. */
-	{
-		char abs_card[1024], id_path[1024];
-		snprintf(abs_card, sizeof(abs_card), "%s/game/card.bin", dir);
-		snprintf(id_path, sizeof(id_path), "%s/game/key.dat", dir);
-		{
-			std::string sub = std::string(dir) + "/game";
-			path_mkdir(sub.c_str());
-		}
-		put(dir, "game/card.bin", card, sizeof(card));
-		put(dir, "game/key.dat", id, sizeof(id));
-		FileMcd_EmuClose();
-		strcpy(EmuFolders.MemoryCards, "/nonexistent");
-		strcpy(EmuConfig.Mcd[0].Filename, abs_card);
-		FileMcd_SetIdPath(0, id_path);
-		FileMcd_EmuOpen();
-		got = FileMcd_GetMagicGateId(0, 0);
-		check(FileMcd_IsPresent(0, 0) && got && memcmp(got, id, 8) == 0,
-			"an absolute card path is opened where it is, its ID from the file named for it");
-		FileMcd_SetIdPath(0, NULL);
-	}
-
 	FileMcd_EmuClose();
 	test_transient_card(dir, "non-primary", false);
 	test_transient_card(dir, "primary", true);
+	test_arcade_card((std::string(dir) + "/arcade-transient").c_str(), id, false);
+	test_arcade_card((std::string(dir) + "/arcade-legacy").c_str(), id, true);
 	printf(failures ? "mcdid: %d failure(s)\n" : "mcdid: ok\n", failures);
 	return failures != 0;
 }

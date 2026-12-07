@@ -264,6 +264,9 @@ static bool s_python2_content                  = false;
 static bool s_python1_content                  = false;
 static p1io* s_python1_board                   = NULL;
 static int  s_python1_io_mode                  = P1IO_MODE_JVS;
+#if defined(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE) && defined(RETRO_ENVIRONMENT_SET_SAVE_INTERFACE)
+static bool s_python1_has_dongle;
+#endif
 static u32  setting_dev9_hdd_sectors           = 40u * (1024 * 1024 * 1024 / 512);
 static bool setting_enable_hw_hacks            = false;
 static int setting_sw_renderer_threads         = 2;
@@ -2531,6 +2534,9 @@ static void libretro_python1_release(void)
 	p1io_destroy(s_python1_board);
 	s_python1_board = NULL;
 	FileMcd_SetIdPath(0, NULL);
+#if defined(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE) && defined(RETRO_ENVIRONMENT_SET_SAVE_INTERFACE)
+	s_python1_has_dongle = false;
+#endif
 }
 
 static void libretro_teardown_cpu_thread(void)
@@ -2685,6 +2691,9 @@ static bool libretro_load_python1(const char* path)
 	{
 		s_option_config.Mcd[0].Enabled = true;
 		strlcpy(s_option_config.Mcd[0].Filename, d->memcard, sizeof(s_option_config.Mcd[0].Filename));
+#if defined(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE) && defined(RETRO_ENVIRONMENT_SET_SAVE_INTERFACE)
+		s_python1_has_dongle = true;
+#endif
 	}
 	FileMcd_SetIdPath(0, d->memcard_id);
 	USBSetPerfectPool(d->io_mode == P1IO_MODE_PPOOL);
@@ -2739,10 +2748,17 @@ static void save_cards_register(const struct retro_save_frontend_interface* fron
 		struct retro_save_item* item;
 		char* stable_path;
 
-		if (!path || (slot == 0 && s_python1_content))
+		if (!path)
 			continue;
-		item = &items[s_save_card_count];
-		stable_path = s_save_card_paths[s_save_card_count++];
+		stable_path = s_save_card_paths[s_save_card_count];
+		if (slot == 0 && s_python1_has_dongle)
+		{
+			/* Per-game settings may have replaced the dongle in slot 1. */
+			emu_config_fullpath_to_mcd(&s_option_config, stable_path, PCSX2_PATH_MAX, slot);
+			if (!strcmp(path, stable_path))
+				continue;
+		}
+		item = &items[s_save_card_count++];
 		item->root = RETRO_SAVE_ROOT_ABSOLUTE;
 		if (base && !strncmp(path, base, base_len) && path[base_len] == '/')
 			item->root = use_save_dir ? RETRO_SAVE_ROOT_SAVE_DIR : RETRO_SAVE_ROOT_SYSTEM_DIR;
