@@ -41,6 +41,9 @@ void FileMcd_GetDefaultName(char* out, size_t out_size, uint slot);
 uint FileMcd_ConvertToSlot(uint port, uint slot);
 void FileMcd_EmuOpen(void);
 void FileMcd_EmuClose(void);
+/* Borrow the original path of a file-backed mount until the slot closes.
+ * NULL for an unmounted or RAM-only slot. Size is the on-disk size. */
+const char* FileMcd_GetOpenPath(unsigned slot, int64_t* size);
 s32 FileMcd_IsPresent(uint port, uint slot);
 /* The card's own MagicGate ID, from <image>.id beside its image (an
  * arcade dongle's); NULL when it has none. */

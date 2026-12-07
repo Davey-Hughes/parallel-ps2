@@ -67,6 +67,20 @@ uint32_t memcard_ecc(const uint8_t *buf)
 	     | ((line_parity_1 & 0xFF) << 16);
 }
 
+void memcard_encode_page(uint8_t *page)
+{
+	int j;
+	for (j = 0; j < 4; j++)
+	{
+		const uint32_t ecc = memcard_ecc(page + j * 128);
+		uint8_t *e = page + MEMCARD_PAGE_DATA + j * 3;
+		e[0] = (uint8_t)ecc;
+		e[1] = (uint8_t)(ecc >> 8);
+		e[2] = (uint8_t)(ecc >> 16);
+	}
+	memset(page + MEMCARD_PAGE_DATA + 12, 0, 4);
+}
+
 /* Opens the input, and the output's temporary (filestream_open_atomic);
  * on failure neither is left open. */
 static int open_pair(const char *file_in, const char *file_out,
@@ -113,23 +127,14 @@ int memcard_noecc_to_raw(const char *file_in, const char *file_out)
 	if (!open_pair(file_in, file_out, &fin, &fout))
 		return 0;
 	pages = filestream_get_size(fin) / MEMCARD_PAGE_DATA;
-	memset(page + MEMCARD_PAGE_DATA, 0, MEMCARD_PAGE_RAW - MEMCARD_PAGE_DATA);
 	for (i = 0; ok && i < pages; i++)
 	{
-		int j;
 		if (filestream_read(fin, page, MEMCARD_PAGE_DATA) != MEMCARD_PAGE_DATA)
 		{
 			ok = 0;
 			break;
 		}
-		for (j = 0; j < 4; j++)
-		{
-			const uint32_t ecc = memcard_ecc(page + j * 128);
-			uint8_t *e = page + MEMCARD_PAGE_DATA + j * 3;
-			e[0] = (uint8_t)ecc;
-			e[1] = (uint8_t)(ecc >> 8);
-			e[2] = (uint8_t)(ecc >> 16);
-		}
+		memcard_encode_page(page);
 		if (filestream_write(fout, page, MEMCARD_PAGE_RAW) != MEMCARD_PAGE_RAW)
 			ok = 0;
 	}

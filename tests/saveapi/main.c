@@ -69,6 +69,15 @@ static unsigned s_frames;
 static bool s_loading;
 static bool s_bad_get;
 static bool s_missing_bios;
+static bool s_test_cards;
+static bool s_shared_cards;
+static bool s_refuse_set;
+static bool s_clear_flags;
+static bool s_clear_storage;
+static bool s_bad_set;
+static unsigned s_sets;
+static char s_save_dir[1100];
+static retro_save_can_snapshot_t s_can_snapshot;
 
 static sa_fn sa_sym(sa_handle handle, const char* name)
 {
@@ -116,6 +125,39 @@ static void sa_marker(const char* event)
 	fflush(stdout);
 }
 
+static bool sa_check_items(const struct retro_save_interface* save)
+{
+	unsigned i;
+	if (!save || save->interface_version != RETRO_SAVE_INTERFACE_VERSION ||
+		save->num_items != (s_shared_cards ? 2u : 1u) ||
+		save->item_size != sizeof(struct retro_save_item) || !save->items ||
+		!save->can_snapshot || save->request || save->get_result ||
+		save->get_generation || save->loaded || save->legacy_load || save->redirect ||
+		save->blob_size || save->blob_save || save->blob_load || save->entries ||
+		save->frontend_event)
+		return false;
+	for (i = 0; i < save->num_items; i++)
+	{
+		const struct retro_save_item* item = &save->items[i];
+		const char* path = !s_shared_cards ? "derived.name.ps2" :
+			i ? "pcsx2/memcards/Mcd002.ps2" : "pcsx2/memcards/Mcd001.ps2";
+		if (!item->id || strcmp(item->id, i ? "card2" : "card1") ||
+			!item->path || strcmp(item->path, path) ||
+			item->root != (s_shared_cards ? RETRO_SAVE_ROOT_SYSTEM_DIR : RETRO_SAVE_ROOT_SAVE_DIR) ||
+			item->scope != (s_shared_cards ? RETRO_SAVE_SCOPE_SHARED : RETRO_SAVE_SCOPE_CONTENT) ||
+			(s_shared_cards && (!item->scope_key || !*item->scope_key)) ||
+			item->storage != RETRO_SAVE_STORAGE_CORE_FILE ||
+			item->legacy_memory != RETRO_SAVE_NO_LEGACY_MEMORY ||
+			item->state_relation != RETRO_SAVE_STATE_NOT_IN_STATE ||
+			item->flags != (s_clear_flags ? 0 : RETRO_SAVE_FLAG_UNLOAD_WRITES) ||
+			item->role != RETRO_SAVE_ROLE_PROGRESS || item->write_timing != RETRO_SAVE_WRITE_THROUGH ||
+			!item->format || strcmp(item->format, i ? "psx:card" : "ps2:card") ||
+			save->can_snapshot(i))
+			return false;
+	}
+	return !s_shared_cards || strcmp(save->items[0].scope_key, save->items[1].scope_key) != 0;
+}
+
 static bool sa_environment(unsigned cmd, void* data)
 {
 	struct retro_variable* var;
@@ -150,13 +192,33 @@ static bool sa_environment(unsigned cmd, void* data)
 				save->storage_kinds = 0;
 				save->item_flags = 0;
 			}
+			if (s_clear_flags)
+				save->item_flags = 0;
+			if (s_clear_storage)
+				save->storage_kinds = 0;
 			return s_case->supported;
+		case RETRO_ENVIRONMENT_SET_SAVE_INTERFACE:
+			s_sets++;
+			if (!s_loading || s_gets != 1 || !s_case->supported ||
+				s_case->instance != RETRO_SAVE_INSTANCE_PRIMARY)
+				s_bad_set = true;
+			if (s_test_cards)
+			{
+				const struct retro_save_interface* iface = (const struct retro_save_interface*)data;
+				if (!sa_check_items(iface))
+					s_bad_set = true;
+				else if (!s_refuse_set)
+					s_can_snapshot = iface->can_snapshot;
+			}
+			return !s_refuse_set;
 		case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
 			((struct retro_log_callback*)data)->log = sa_log;
 			return true;
 		case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
-		case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
 			*(const char**)data = s_system_dir;
+			return true;
+		case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+			*(const char**)data = s_test_cards ? s_save_dir : s_system_dir;
 			return true;
 		case RETRO_ENVIRONMENT_GET_LANGUAGE:
 			*(unsigned*)data = RETRO_LANGUAGE_ENGLISH;
@@ -177,6 +239,8 @@ static bool sa_environment(unsigned cmd, void* data)
 				var->value = "Software (SW)";
 			else if (!strcmp(var->key, "pcsx2_fastboot"))
 				var->value = "disabled";
+			else if (!strcmp(var->key, "pcsx2_shared_memory_cards"))
+				var->value = !s_test_cards || s_shared_cards ? "enabled" : "disabled";
 			return var->value != NULL;
 		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
 			*(bool*)data = false;
@@ -209,6 +273,19 @@ static bool sa_write_bios(const char* path)
 	return fclose(f) == 0 && written == sizeof(rom);
 }
 
+static bool sa_prepare_boot(const char* path)
+{
+	char bios[1100];
+	sprintf(bios, "%s/pcsx2", path);
+	if (sa_mkdir(bios) != 0)
+		return false;
+	sprintf(bios, "%s/pcsx2/bios", path);
+	if (sa_mkdir(bios) != 0)
+		return false;
+	sprintf(bios, "%s/pcsx2/bios/saveapi.bin", path);
+	return sa_write_bios(bios);
+}
+
 static bool sa_check_dir(const char* path, bool expected)
 {
 	struct stat st;
@@ -229,23 +306,13 @@ static bool test_instance_startup(const struct sa_core* core,
 	unsigned i;
 
 	s_case = test;
-	s_gets = s_frames = 0;
-	s_bad_get = s_missing_bios = false;
+	s_gets = s_frames = s_sets = 0;
+	s_bad_get = s_missing_bios = s_bad_set = false;
 	sprintf(s_system_dir, "%s/%s", scratch, test->name);
 	if (sa_mkdir(s_system_dir) != 0)
 		goto setup_failed;
-	if (boot)
-	{
-		sprintf(path, "%s/pcsx2", s_system_dir);
-		if (sa_mkdir(path) != 0)
-			goto setup_failed;
-		sprintf(path, "%s/pcsx2/bios", s_system_dir);
-		if (sa_mkdir(path) != 0)
-			goto setup_failed;
-		sprintf(path, "%s/pcsx2/bios/saveapi.bin", s_system_dir);
-		if (!sa_write_bios(path))
-			goto setup_failed;
-	}
+	if (boot && !sa_prepare_boot(s_system_dir))
+		goto setup_failed;
 	sa_marker("BEGIN");
 	core->init();
 	s_loading = true;
@@ -283,7 +350,7 @@ static bool test_instance_startup(const struct sa_core* core,
 		core->unload();
 	}
 	core->deinit();
-	if (s_gets != 1 || s_bad_get)
+	if (s_gets != 1 || s_bad_get || s_bad_set || (!boot && s_sets))
 	{
 		fprintf(stderr, "FAIL %s: expected one valid negotiation, saw %u GET (invalid: %u)\n",
 			test->name, s_gets, (unsigned)s_bad_get);
@@ -297,12 +364,127 @@ setup_failed:
 	return false;
 }
 
+static bool sa_write_image(const char* path, int byte, unsigned count)
+{
+	unsigned char block[2048];
+	bool ok = true;
+	FILE* f = fopen(path, "wb");
+	if (!f)
+		return false;
+	memset(block, byte, sizeof(block));
+	while (ok && count--)
+		ok = fwrite(block, 1, sizeof(block), f) == sizeof(block);
+	return fclose(f) == 0 && ok;
+}
+
+static bool sa_image_is(const char* path, int byte, unsigned size)
+{
+	unsigned char block[2048];
+	unsigned i;
+	bool ok = true;
+	FILE* f = fopen(path, "rb");
+	if (!f)
+		return false;
+	while (ok && size)
+	{
+		ok = fread(block, 1, sizeof(block), f) == sizeof(block);
+		for (i = 0; ok && i < sizeof(block); i++)
+			ok = block[i] == byte;
+		size -= sizeof(block);
+	}
+	ok = ok && fgetc(f) == EOF && !ferror(f);
+	return fclose(f) == 0 && ok;
+}
+
+static bool test_card_descriptors(const struct sa_core* core, const char* scratch,
+	const struct sa_case* test, bool shared, bool refuse, bool clear_flags, bool clear_storage)
+{
+	char disc[1100], card1[1200], card2[1200];
+	struct retro_game_info info;
+	bool loaded, ok;
+	unsigned i;
+	const unsigned count = shared ? 2 : 1;
+	const unsigned expected_sets = test->supported && !clear_storage ? 1 : 0;
+
+	s_case = test;
+	s_test_cards = true;
+	s_shared_cards = shared;
+	s_refuse_set = refuse;
+	s_clear_flags = clear_flags;
+	s_clear_storage = clear_storage;
+	s_can_snapshot = NULL;
+	s_gets = s_sets = s_frames = 0;
+	s_bad_get = s_bad_set = false;
+	sprintf(s_system_dir, "%s/%s", scratch, test->name);
+	sprintf(s_save_dir, "%s/saves", s_system_dir);
+	sprintf(disc, "%s/derived.name.iso", s_system_dir);
+	if (sa_mkdir(s_system_dir) || !sa_prepare_boot(s_system_dir) ||
+		sa_mkdir(s_save_dir) || !sa_write_image(disc, 0, 64))
+		goto setup_failed;
+	if (shared)
+	{
+		sprintf(card2, "%s/pcsx2/memcards", s_system_dir);
+		if (sa_mkdir(card2))
+			goto setup_failed;
+		sprintf(card1, "%s/pcsx2/memcards/Mcd001.ps2", s_system_dir);
+		sprintf(card2, "%s/pcsx2/memcards/Mcd002.ps2", s_system_dir);
+		if (!sa_write_image(card2, 0xa5, 64))
+			goto setup_failed;
+	}
+	else
+		sprintf(card1, "%s/derived.name.ps2", s_save_dir);
+	memset(&info, 0, sizeof(info));
+	info.path = disc;
+	core->init();
+	s_loading = true;
+	loaded = core->load(&info);
+	s_loading = false;
+	ok = loaded && s_gets == 1 && !s_bad_get && !s_bad_set && s_sets == expected_sets;
+	if (loaded)
+	{
+		core->run();
+		if (s_can_snapshot)
+			for (i = 0; i < count; i++)
+				ok = !s_can_snapshot(i) && ok;
+		core->unload();
+		if (s_can_snapshot)
+			for (i = 0; i < count; i++)
+				ok = s_can_snapshot(i) && ok;
+		ok = sa_image_is(card1, 0xff, 8 * 1081344) && ok;
+		if (shared)
+			ok = sa_image_is(card2, 0xa5, 0x20000) && ok;
+		else
+		{
+			struct stat st;
+			sprintf(card2, "%s/Mcd002.ps2", s_save_dir);
+			ok = stat(card2, &st) != 0 && errno == ENOENT && ok;
+		}
+	}
+	core->deinit();
+	printf("%s %s: %u SET (expected %u), bad SET %u, loaded %u, frames %u\n",
+		ok ? "ok" : "FAIL", test->name, s_sets, expected_sets, (unsigned)s_bad_set,
+		(unsigned)loaded, s_frames);
+	return ok;
+
+setup_failed:
+	fprintf(stderr, "FAIL %s: cannot set up descriptor fixture (%d)\n", test->name, errno);
+	return false;
+}
+
 int main(int argc, char** argv)
 {
 	static const struct sa_case reuse[] = {
 		{ "boot-primary-first", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
 		{ "boot-secondary", RETRO_SAVE_INSTANCE_SECONDARY, true, false, false },
 		{ "boot-primary-again", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true }
+	};
+	static const struct sa_case descriptor[] = {
+		{ "cards-shared", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
+		{ "cards-per-game", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
+		{ "cards-refused", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
+		{ "cards-no-flags", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
+		{ "cards-no-storage", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
+		{ "cards-legacy", RETRO_SAVE_INSTANCE_SECONDARY, false, false, true }
 	};
 	struct sa_core core;
 	sa_handle handle;
@@ -358,7 +540,10 @@ int main(int argc, char** argv)
 	for (i = 0; i < sizeof(reuse) / sizeof(reuse[0]); i++)
 		if (!test_instance_startup(&core, argv[2], &reuse[i], true))
 			ok = false;
+	for (i = 0; i < sizeof(descriptor) / sizeof(descriptor[0]); i++)
+		if (!test_card_descriptors(&core, argv[2], &descriptor[i], i != 1, i == 2, i == 3, i == 4))
+			ok = false;
 	if (ok)
-		puts("saveapi: startup and resident-core reuse passed");
+		puts("saveapi: startup, resident-core reuse and card descriptors passed");
 	return ok ? 0 : 1;
 }

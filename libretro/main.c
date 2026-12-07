@@ -36,6 +36,7 @@
 #include "../pcsx2/FireWire/p1io.h"
 #include "../pcsx2/FW.h"
 #include "../pcsx2/MemoryCardFile.h"
+#include "../pcsx2/memcard_ecc.h"
 #include "../pcsx2/DEV9/ATA/HddCreate.h"
 #include "../pcsx2/DEV9/ATA/HddImage.h"
 #include "../pcsx2/CDVD/CDVDnvram.h"
@@ -2700,6 +2701,85 @@ done:
 	return ok;
 }
 
+#if defined(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE) && defined(RETRO_ENVIRONMENT_SET_SAVE_INTERFACE)
+static bool s_save_cards_unloaded;
+static unsigned s_save_card_count;
+/* The EE owns the mounted paths and may replace them before unload. */
+static char s_save_card_paths[2][PCSX2_PATH_MAX];
+
+static bool RETRO_CALLCONV save_cards_can_snapshot(unsigned item)
+{
+	return s_save_cards_unloaded && item < s_save_card_count;
+}
+
+static void save_cards_register(const struct retro_save_frontend_interface* frontend,
+		const char* system_base)
+{
+	static const char* const ids[] = { "card1", "card2" };
+	static const char* const labels[] = { "Memory Card 1", "Memory Card 2" };
+	const bool content_card = s_content_name[0] != '\0';
+	const bool use_save_dir = s_option_memcards[0] != '\0';
+	const char* base = use_save_dir ? s_option_memcards : system_base;
+	size_t base_len = base ? strlen(base) : 0;
+	struct retro_save_item items[2];
+	struct retro_save_interface save;
+	unsigned slot;
+
+	if (frontend->interface_version < RETRO_SAVE_INTERFACE_VERSION ||
+		!(frontend->storage_kinds & RETRO_SAVE_STORAGE_BIT(RETRO_SAVE_STORAGE_CORE_FILE)))
+		return;
+
+	while (base_len && (base[base_len - 1] == '/' || base[base_len - 1] == '\\'))
+		base_len--;
+	memset(items, 0, sizeof(items));
+	for (slot = 0; slot < 2; slot++)
+	{
+		int64_t size;
+		const char* path = FileMcd_GetOpenPath(slot, &size);
+		struct retro_save_item* item;
+		char* stable_path;
+
+		if (!path || (slot == 0 && s_python1_content))
+			continue;
+		item = &items[s_save_card_count];
+		stable_path = s_save_card_paths[s_save_card_count++];
+		item->root = RETRO_SAVE_ROOT_ABSOLUTE;
+		if (base && !strncmp(path, base, base_len) && path[base_len] == '/')
+			item->root = use_save_dir ? RETRO_SAVE_ROOT_SAVE_DIR : RETRO_SAVE_ROOT_SYSTEM_DIR;
+		strlcpy(stable_path, item->root == RETRO_SAVE_ROOT_ABSOLUTE ? path : path + base_len + 1,
+				PCSX2_PATH_MAX);
+		item->id = ids[slot];
+		item->label = labels[slot];
+		item->path = stable_path;
+		item->storage = RETRO_SAVE_STORAGE_CORE_FILE;
+		item->scope = content_card ? RETRO_SAVE_SCOPE_CONTENT : RETRO_SAVE_SCOPE_SHARED;
+		item->scope_key = content_card ? NULL : ids[slot];
+		item->legacy_memory = RETRO_SAVE_NO_LEGACY_MEMORY;
+		item->state_relation = RETRO_SAVE_STATE_NOT_IN_STATE;
+		item->role = RETRO_SAVE_ROLE_PROGRESS;
+		item->write_timing = RETRO_SAVE_WRITE_THROUGH;
+		item->flags = frontend->item_flags & RETRO_SAVE_FLAG_UNLOAD_WRITES;
+		if (strcmp(path_get_extension(path), "bin") != 0)
+		{
+			if (FileMcd_IsPSX(slot, 0))
+				item->format = "psx:card";
+			else if (size > 0 && size % MEMCARD_PAGE_RAW == 0)
+				item->format = "ps2:card";
+		}
+	}
+	if (!s_save_card_count)
+		return;
+
+	memset(&save, 0, sizeof(save));
+	save.interface_version = RETRO_SAVE_INTERFACE_VERSION;
+	save.num_items = s_save_card_count;
+	save.item_size = sizeof(items[0]);
+	save.items = items;
+	save.can_snapshot = save_cards_can_snapshot;
+	environ_cb(RETRO_ENVIRONMENT_SET_SAVE_INTERFACE, &save);
+}
+#endif
+
 bool retro_load_game(const struct retro_game_info* game)
 {
 	VMBootParameters boot_params;
@@ -2707,13 +2787,18 @@ bool retro_load_game(const struct retro_game_info* game)
 	int format;
 #ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
 	struct retro_save_frontend_interface save_frontend;
+	bool have_save_frontend;
 
+#ifdef RETRO_ENVIRONMENT_SET_SAVE_INTERFACE
+	s_save_cards_unloaded = false;
+	s_save_card_count = 0;
+#endif
 	memset(&save_frontend, 0, sizeof(save_frontend));
 	save_frontend.interface_version = RETRO_SAVE_INTERFACE_VERSION;
 	save_frontend.storage_kinds = RETRO_SAVE_STORAGE_BIT(RETRO_SAVE_STORAGE_CORE_FILE);
 	save_frontend.item_flags = RETRO_SAVE_FLAG_UNLOAD_WRITES;
-	emu_set_persistence_allowed(!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE,
-				&save_frontend) || save_frontend.instance == RETRO_SAVE_INSTANCE_PRIMARY);
+	have_save_frontend = environ_cb(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE, &save_frontend);
+	emu_set_persistence_allowed(!have_save_frontend || save_frontend.instance == RETRO_SAVE_INSTANCE_PRIMARY);
 #else
 	emu_set_persistence_allowed(true);
 #endif
@@ -3012,6 +3097,10 @@ bool retro_load_game(const struct retro_game_info* game)
 		retro_eventcount_commit_wait(&cpu_thread_boot_ec, key);
 	}
 
+#if defined(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE) && defined(RETRO_ENVIRONMENT_SET_SAVE_INTERFACE)
+	if (have_save_frontend && emu_persistence_allowed())
+		save_cards_register(&save_frontend, system_base);
+#endif
 	return true;
 }
 
@@ -3086,6 +3175,9 @@ void retro_unload_game(void)
 	s_python1_content = false;
 
 	retro_set_region(RETRO_REGION_NTSC); /* set back to default */
+#if defined(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE) && defined(RETRO_ENVIRONMENT_SET_SAVE_INTERFACE)
+	s_save_cards_unloaded = true;
+#endif
 }
 
 /* SET_SYSTEM_AV_INFO makes the frontend tear down and rebuild its whole video

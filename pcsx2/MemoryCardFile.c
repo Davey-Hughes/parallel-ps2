@@ -24,6 +24,7 @@
 #include <string/stdstring.h>
 #include <libretro.h>
 
+#include "Config.h"
 #include "MemoryCardFile.h"
 #include "memcard_ecc.h"
 
@@ -34,8 +35,8 @@ extern retro_log_printf_t log_cb;
 #define MC2_ERASE_SIZE 8448 /* 528 * 16 */
 #define PSX_CARD_SIZE 0x20000
 
-/* A card per combined slot, the whole image in RAM: reads come from it,
- * writes go to it and through to the file at once. */
+/* A card per combined slot. The file is held open for write-through
+ * mounts; a transient card has only the RAM image. */
 typedef struct mcd_card
 {
 	RFILE* file;
@@ -260,19 +261,82 @@ static void open_card(uint slot, char* fname, char* staged)
 			memset(c->data + have, 0xff, c->size - have);
 		}
 	}
+}
 
-	if (!c->ispsx && c->data && s_chkaddr + sizeof(c->chksum) <= c->size)
-		memcpy(&c->chksum, c->data + s_chkaddr, sizeof(c->chksum));
+static bool read_transient_card(RFILE* fp, mcd_card* c, bool noecc)
+{
+	const int64_t source_size = filestream_get_size(fp);
+	uint64_t raw_size;
+	size_t offset;
+
+	if (source_size <= 0)
+		return false;
+	raw_size = noecc ? (uint64_t)(source_size / MEMCARD_PAGE_DATA) * MEMCARD_PAGE_RAW
+		: (uint64_t)source_size;
+	if (!raw_size || raw_size > (size_t)-1 || raw_size > INT64_MAX)
+		return false;
+	c->data = (u8*)malloc((size_t)raw_size);
+	if (!c->data)
+		return false;
+	c->file_size = (int64_t)raw_size;
+	c->size = (size_t)raw_size;
+	c->ispsx = c->file_size == PSX_CARD_SIZE;
+	if (!noecc)
+		return filestream_read(fp, c->data, c->file_size) == c->file_size;
+	for (offset = 0; offset < c->size; offset += MEMCARD_PAGE_RAW)
+	{
+		u8* page = c->data + offset;
+		if (filestream_read(fp, page, MEMCARD_PAGE_DATA) != MEMCARD_PAGE_DATA)
+			return false;
+		memcard_encode_page(page);
+	}
+	return true;
+}
+
+static void open_transient_card(uint slot, const char* fname)
+{
+	mcd_card* c = &s_cards[slot];
+	RFILE* fp;
+
+	if (!path_is_directory(fname))
+	{
+		fp = filestream_open(fname, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+		if (fp)
+		{
+			const bool ok = read_transient_card(fp, c, string_ends_with(fname, ".bin"));
+			filestream_close(fp);
+			if (ok)
+			{
+				load_card_id(slot, fname);
+				return;
+			}
+		}
+		else if (!path_is_valid(fname))
+		{
+			c->data = (u8*)malloc(8 * MC2_MBSIZE);
+			if (c->data)
+			{
+				c->file_size = c->size = 8 * MC2_MBSIZE;
+				memset(c->data, 0xff, c->size);
+				load_card_id(slot, fname);
+				return;
+			}
+		}
+	}
+	log_cb(RETRO_LOG_ERROR, "Could not load memory card into RAM: %s\n", fname);
+	free(c->data);
+	memset(c, 0, sizeof(*c));
 }
 
 static void open_cards(void)
 {
 	/* The card's path and its staging name, off the stack. */
+	const bool persist = emu_persistence_allowed();
 	char* paths = (char*)malloc(PCSX2_PATH_MAX);
-	char* staged = (char*)malloc(PCSX2_PATH_MAX);
+	char* staged = persist ? (char*)malloc(PCSX2_PATH_MAX) : NULL;
 	uint slot;
 
-	if (!paths || !staged)
+	if (!paths || (persist && !staged))
 	{
 		free(paths);
 		free(staged);
@@ -286,7 +350,12 @@ static void open_cards(void)
 			continue;
 		if (!emu_config_mcd(slot, paths, PCSX2_PATH_MAX) || !paths[0])
 			continue;
-		open_card(slot, paths, staged);
+		if (persist)
+			open_card(slot, paths, staged);
+		else
+			open_transient_card(slot, paths);
+		if (!c->ispsx && c->data && s_chkaddr + sizeof(c->chksum) <= c->size)
+			memcpy(&c->chksum, c->data + s_chkaddr, sizeof(c->chksum));
 	}
 	free(paths);
 	free(staged);
@@ -298,14 +367,13 @@ static void close_cards(void)
 	for (slot = 0; slot < MCD_SLOTS; ++slot)
 	{
 		mcd_card* c = &s_cards[slot];
-		if (!c->file)
-			continue;
-
-		/* The checksum word goes back. */
-		if (!c->ispsx && filestream_seek(c->file, s_chkaddr, RETRO_VFS_SEEK_POSITION_START) == 0)
-			filestream_write(c->file, &c->chksum, sizeof(c->chksum));
-		filestream_close(c->file);
-		c->file = NULL;
+		if (c->file)
+		{
+			/* The checksum word goes back. */
+			if (!c->ispsx && filestream_seek(c->file, s_chkaddr, RETRO_VFS_SEEK_POSITION_START) == 0)
+				filestream_write(c->file, &c->chksum, sizeof(c->chksum));
+			filestream_close(c->file);
+		}
 
 		if (c->filename && string_ends_with(c->filename, ".bin"))
 		{
@@ -322,10 +390,7 @@ static void close_cards(void)
 
 		free(c->data);
 		free(c->filename);
-		c->data = NULL;
-		c->filename = NULL;
-		c->size = 0;
-		c->file_size = -1;
+		memset(c, 0, sizeof(*c));
 	}
 }
 
@@ -351,6 +416,16 @@ static mcd_card* card(uint port, uint slot)
 	return combined < MCD_SLOTS ? &s_cards[combined] : NULL;
 }
 
+const char* FileMcd_GetOpenPath(unsigned slot, int64_t* size)
+{
+	const mcd_card* c = slot < MCD_SLOTS ? &s_cards[slot] : NULL;
+	if (!c || !c->file || !c->filename)
+		return NULL;
+	if (size)
+		*size = string_ends_with(c->filename, ".bin") ? path_get_size(c->filename) : c->file_size;
+	return c->filename;
+}
+
 const u8* FileMcd_GetMagicGateId(uint port, uint slot)
 {
 	const mcd_card* c = card(port, slot);
@@ -360,7 +435,7 @@ const u8* FileMcd_GetMagicGateId(uint port, uint slot)
 s32 FileMcd_IsPresent(uint port, uint slot)
 {
 	const mcd_card* c = card(port, slot);
-	return c && c->file != NULL;
+	return c && (c->file || c->data);
 }
 
 void FileMcd_GetSizeInfo(uint port, uint slot, McdSizeInfo* out)
@@ -370,7 +445,7 @@ void FileMcd_GetSizeInfo(uint port, uint slot, McdSizeInfo* out)
 	out->SectorSize = 512;            /* 0x0200 */
 	out->EraseBlockSizeInSectors = 16; /* 0x0010 */
 	out->Xor = 18;                     /* 0x12: XOR of 02 00 00 10 */
-	if (c && c->file)
+	if (c && (c->file || c->data))
 		out->McdSizeInSectors = (u32)c->file_size / (out->SectorSize + out->EraseBlockSizeInSectors);
 	else
 		out->McdSizeInSectors = 0x4000;
@@ -425,6 +500,8 @@ s32 FileMcd_Save(uint port, uint slot, const u8* src, u32 adr, int size)
 		}
 	}
 	/* Just the changed region goes to the file, at once. */
+	if (!c->file)
+		return 1;
 	if (filestream_seek(c->file, adr, RETRO_VFS_SEEK_POSITION_START) != 0)
 		return 0;
 	return filestream_write(c->file, dst, size) == (int64_t)size;
@@ -437,9 +514,9 @@ s32 FileMcd_EraseBlock(uint port, uint slot, u32 adr)
 		return 1;
 	if ((size_t)adr + MC2_ERASE_SIZE > c->size)
 		return 0;
-	/* The RAM image and the file both: a later read must not see what was
-	 * there before. */
 	memset(c->data + adr, 0xff, MC2_ERASE_SIZE);
+	if (!c->file)
+		return 1;
 	if (filestream_seek(c->file, adr, RETRO_VFS_SEEK_POSITION_START) != 0)
 		return 0;
 	return filestream_write(c->file, c->data + adr, MC2_ERASE_SIZE) == (int64_t)MC2_ERASE_SIZE;
@@ -448,7 +525,7 @@ s32 FileMcd_EraseBlock(uint port, uint slot, u32 adr)
 u64 FileMcd_GetCRC(uint port, uint slot)
 {
 	const mcd_card* c = card(port, slot);
-	if (!c || !c->file)
+	if (!c || (!c->file && !c->data))
 		return 0;
 	if (c->ispsx)
 	{
