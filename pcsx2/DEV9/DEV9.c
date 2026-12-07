@@ -241,7 +241,7 @@ void DEV9shutdown(void)
  * the image with the extension .hddid. */
 static int dev9_ata_open(const char* hddPath)
 {
-	if (ata_open(dev9.ata, hddPath, EmuConfig.DEV9.HddSizeSectors) != 0)
+	if (ata_open(dev9.ata, hddPath, EmuConfig.DEV9.HddSizeSectors, !emu_persistence_allowed()) != 0)
 		return -1;
 	if (EmuConfig.DEV9.HddIdFile[0])
 		ata_load_hdd_id(dev9.ata, EmuConfig.DEV9.HddIdFile);
@@ -264,7 +264,7 @@ s32 DEV9open(void)
 {
 	const char* hddPath;
 	log_cb(RETRO_LOG_DEBUG, "DEV9: DEV9open\n");
-	log_cb(RETRO_LOG_DEBUG, "DEV9: open r+: %s\n", EmuConfig.DEV9.HddFile);
+	log_cb(RETRO_LOG_DEBUG, "DEV9: HDD image: %s\n", EmuConfig.DEV9.HddFile);
 
 	hddPath = GetHDDPath();
 
@@ -1131,8 +1131,8 @@ void DEV9writeDMA8Mem(u32* pMem, int size)
 		smap_writeDMA8Mem(pMem, size);
 	else
 	{
-		if (dev9.xfr_ctrl & SPD_XFR_DMAEN &&
-			dev9.xfr_ctrl & SPD_XFR_WRITE)
+		if ((dev9.xfr_ctrl & SPD_XFR_DMAEN) && (dev9.xfr_ctrl & SPD_XFR_WRITE) &&
+			!dev9.ata->readOnly)
 		{
 			IOPWriteFIFO(size);
 			ata_write_dma8_mem(dev9.ata, (u8*)pMem, size);
@@ -1167,8 +1167,7 @@ void DEV9CheckChanges(const Pcsx2Config* old_config)
 	{
 		if (old_config->DEV9.HddEnable)
 		{
-			/* ATA::Open/Close dosn't set any regs */
-			/* So we can close/open to apply settings */
+			/* Reopen the backing image when its settings change. */
 			if (strcmp(EmuConfig.DEV9.HddFile, old_config->DEV9.HddFile) != 0 ||
 				strcmp(EmuConfig.DEV9.HddIdFile, old_config->DEV9.HddIdFile) != 0 ||
 				EmuConfig.DEV9.HddSizeSectors != old_config->DEV9.HddSizeSectors)

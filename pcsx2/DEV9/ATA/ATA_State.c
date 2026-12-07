@@ -108,56 +108,54 @@ void ata_free(ata_state_t* ata)
 	free(ata);
 }
 
-int ata_open(ata_state_t* ata, const char* hddPath, uint64_t size_sectors)
+int ata_open(ata_state_t* ata, const char* hddPath, uint64_t size_sectors, bool read_only)
 {
 	int64_t size;
+
+	ata->readOnly = read_only;
+	if (!path_is_valid(hddPath))
+		return -1;
 
 	ata->hddSizeSectors = size_sectors;
 
 	ata->readBuffer = (uint8_t*)malloc(2 * ATA_READ_CHUNK_BYTES);
 	if (!ata->readBuffer)
-		return -1;
-
-	/* Open File */
-	if (!path_is_valid(hddPath))
-		return -1;
+		goto fail;
 
 	if (hdd_image_kind(hddPath) != HDD_IMAGE_RAW)
 	{
 		/* A VHD or CHD is the disk it describes, whatever the size
 		 * option says. */
-		if (!(ata->hddImg = hdd_image_open(hddPath)))
-			return -1;
+		if (!(ata->hddImg = hdd_image_open(hddPath, read_only)))
+			goto fail;
 		ata->hddImageSize = hdd_image_size(ata->hddImg);
 		ata->hddSizeSectors = ata->hddImageSize / 512;
-		ata->hddSparse = false;
-		ata->hddSparseBlockValid = false;
 	}
 	else
 	{
 		ata->hddImage = filestream_open(hddPath,
-				RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING,
+				read_only ? RETRO_VFS_FILE_ACCESS_READ
+					: RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING,
 				RETRO_VFS_FILE_ACCESS_HINT_NONE);
 		size = ata->hddImage ? filestream_get_size(ata->hddImage) : -1;
 		if (!ata->hddImage || size < 0)
 		{
 			log_cb(RETRO_LOG_ERROR, "Failed to open HDD image '%s'\n", hddPath);
-			return -1;
+			goto fail;
 		}
 
 		/* Store HddImage size for later check */
 		ata->hddImageSize = (uint64_t)size;
 
-		ata_init_sparse_support(ata);
+		if (!read_only)
+			ata_init_sparse_support(ata);
 	}
 
-	ata_create_hdd_info(ata, ata->hddSizeSectors);
-
-	if (!ata_write_queue_init(&ata->writeQueue))
-		return -1;
+	if (!read_only && !ata_write_queue_init(&ata->writeQueue))
+		goto fail;
 
 	if (!retro_eventcount_init(&ata->ioReadyEc))
-		return -1;
+		goto fail;
 
 	retro_atomic_int_init(&ata->ioClose, 0);
 	retro_atomic_int_init(&ata->ioRead, 0);
@@ -174,10 +172,15 @@ int ata_open(ata_state_t* ata, const char* hddPath, uint64_t size_sectors)
 
 	ata->ioThread = sthread_create(ata_io_thread_entry, ata);
 	if (!ata->ioThread)
-		return -1;
+		goto fail;
 	ata->ioRunning = true;
+	ata_create_hdd_info(ata, ata->hddSizeSectors);
 
 	return 0;
+
+fail:
+	ata_close(ata);
+	return -1;
 }
 
 bool ata_load_hdd_id(ata_state_t* ata, const char* path)
@@ -247,6 +250,20 @@ void ata_close(ata_state_t* ata)
 	ata->currentWrite = NULL;
 	ata_write_queue_destroy(&ata->writeQueue);
 
+	if (ata->readOnly)
+	{
+		/* The next open must not finish a read from the detached disk. */
+		ata->waitingCmd = NULL;
+		ata->pioDRQEndTransferFunc = NULL;
+		ata->pioPtr = ata->pioEnd = 0;
+		ata->rdChunks = ata->rdChunksDone = 0;
+		ata->rdChunkInFlight = -1;
+		ata->rdTransferred = 0;
+		ata->nsector = ata->nsectorLeft = 0;
+		ata->dmaReady = false;
+		ata->regStatus &= ~(ATA_STAT_BUSY | ATA_STAT_DRQ);
+	}
+
 	retro_eventcount_free(&ata->ioReadyEc);
 
 	/* Close File Handle */
@@ -273,6 +290,8 @@ void ata_close(ata_state_t* ata)
 
 	free(ata->readBuffer);
 	ata->readBuffer = NULL;
+	ata->hddImageSize = 0;
+	ata->hddSizeSectors = 0;
 }
 
 void ata_hard_reset(ata_state_t* ata)
@@ -450,7 +469,7 @@ void ata_async(ata_state_t* ata, uint32_t cycles)
 			| retro_atomic_load_acquire_int(&ata->ioWrite))
 			return; /* IO Running */
 
-		if (!ata_write_queue_is_empty(&ata->writeQueue)) /* Flush cache */
+		if (!ata->readOnly && !ata_write_queue_is_empty(&ata->writeQueue)) /* Flush cache */
 			ata_io_request(ata, &ata->ioWrite);
 		else if (ata->awaitFlush) /* Fire IRQ on flush completion? */
 		{

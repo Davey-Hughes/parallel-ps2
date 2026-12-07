@@ -64,6 +64,7 @@ extern retro_log_printf_t log_cb;
 struct hdd_image
 {
 	int      kind;
+	bool     read_only;
 	uint64_t size;
 	RFILE*   fp;
 
@@ -217,9 +218,12 @@ static bool vhd_open(hdd_image_t* img, const char* path)
 		return false;
 	}
 	img->vhd_bitmap_bytes = ((img->vhd_block_size / 512 / 8) + 511) & ~511u;
-	if (!(img->vhd_bitmap = (uint8_t*)malloc(img->vhd_bitmap_bytes)))
-		return false;
-	memset(img->vhd_bitmap, 0xFF, img->vhd_bitmap_bytes);
+	if (!img->read_only)
+	{
+		if (!(img->vhd_bitmap = (uint8_t*)malloc(img->vhd_bitmap_bytes)))
+			return false;
+		memset(img->vhd_bitmap, 0xFF, img->vhd_bitmap_bytes);
+	}
 	if (!(img->vhd_bat = (uint32_t*)malloc((size_t)img->vhd_entries * 4)))
 		return false;
 	if (!pread_at(img->fp, img->vhd_bat_off, img->vhd_bat, (uint64_t)img->vhd_entries * 4))
@@ -328,12 +332,16 @@ static bool ovl_open_at(hdd_image_t* img, const char* ovl_path)
 	const rchd_info_t* info = rchd_info(img->chd);
 	uint8_t hdr[OVL_HDR_SIZE];
 	uint8_t have[OVL_HDR_SIZE];
+	const bool exists = path_is_valid(ovl_path);
+
+	if (!exists && img->read_only)
+		return true;
 
 	img->ovl_blocks = (img->size + OVL_BLOCK - 1) / OVL_BLOCK;
 	img->ovl_map_bytes = (img->ovl_blocks + 7) / 8;
 	img->ovl_data_off = (OVL_HDR_SIZE + img->ovl_map_bytes + OVL_BLOCK - 1) / OVL_BLOCK * OVL_BLOCK;
 	if (!(img->ovl_map = (uint8_t*)calloc(1, (size_t)img->ovl_map_bytes + 1))
-		|| !(img->ovl_block = (uint8_t*)malloc(OVL_BLOCK)))
+		|| (!img->read_only && !(img->ovl_block = (uint8_t*)malloc(OVL_BLOCK))))
 		return false;
 
 	memset(hdr, 0, sizeof(hdr));
@@ -343,9 +351,10 @@ static bool ovl_open_at(hdd_image_t* img, const char* ovl_path)
 	put_le64(hdr + 16, img->size);
 	memcpy(hdr + 24, info->sha1, 20);
 
-	if (path_is_valid(ovl_path))
+	if (exists)
 	{
-		if (!(img->ovl = filestream_open(ovl_path, RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING,
+		if (!(img->ovl = filestream_open(ovl_path, img->read_only ? RETRO_VFS_FILE_ACCESS_READ
+				: RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING,
 				RETRO_VFS_FILE_ACCESS_HINT_NONE))
 			|| !pread_at(img->ovl, 0, have, sizeof(have)))
 		{
@@ -362,7 +371,8 @@ static bool ovl_open_at(hdd_image_t* img, const char* ovl_path)
 			log_cb(RETRO_LOG_ERROR, "DEV9: the overlay %s is cut short\n", ovl_path);
 			return false;
 		}
-		log_cb(RETRO_LOG_INFO, "DEV9: HDD writes go to %s\n", ovl_path);
+		if (!img->read_only)
+			log_cb(RETRO_LOG_INFO, "DEV9: HDD writes go to %s\n", ovl_path);
 		return true;
 	}
 
@@ -419,6 +429,9 @@ static bool chd_open(hdd_image_t* img, const char* path)
 
 static bool chd_read(hdd_image_t* img, uint64_t offset, uint8_t* dst, uint32_t len)
 {
+	if (!img->ovl)
+		return !len || chd_read_base(img, offset, dst, len);
+
 	while (len)
 	{
 		const uint64_t block = offset / OVL_BLOCK;
@@ -499,7 +512,7 @@ static bool chd_flush(hdd_image_t* img)
 
 /* ---- the image ----------------------------------------------------------- */
 
-hdd_image_t* hdd_image_open(const char* path)
+hdd_image_t* hdd_image_open(const char* path, bool read_only)
 {
 	hdd_image_t* img;
 	const int kind = hdd_image_kind(path);
@@ -508,9 +521,11 @@ hdd_image_t* hdd_image_open(const char* path)
 	if (kind == HDD_IMAGE_RAW || !(img = (hdd_image_t*)calloc(1, sizeof(*img))))
 		return NULL;
 	img->kind = kind;
+	img->read_only = read_only;
 	img->fp = filestream_open(path,
-		kind == HDD_IMAGE_VHD ? (RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING)
-		                      : RETRO_VFS_FILE_ACCESS_READ,
+		!read_only && kind == HDD_IMAGE_VHD
+			? RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING
+			: RETRO_VFS_FILE_ACCESS_READ,
 		RETRO_VFS_FILE_ACCESS_HINT_NONE);
 	if (!img->fp)
 	{
@@ -536,7 +551,8 @@ void hdd_image_close(hdd_image_t* img)
 		return;
 	if (img->ovl)
 	{
-		chd_flush(img);
+		if (!img->read_only)
+			chd_flush(img);
 		filestream_close(img->ovl);
 	}
 	if (img->chd)
@@ -564,7 +580,7 @@ bool hdd_image_read(hdd_image_t* img, uint64_t offset, void* dst, uint32_t len)
 
 bool hdd_image_write(hdd_image_t* img, uint64_t offset, const void* src, uint32_t len)
 {
-	if (offset > img->size || len > img->size - offset)
+	if (img->read_only || offset > img->size || len > img->size - offset)
 		return false;
 	if (img->kind == HDD_IMAGE_CHD)
 		return chd_write(img, offset, (const uint8_t*)src, len);
@@ -575,6 +591,8 @@ bool hdd_image_write(hdd_image_t* img, uint64_t offset, const void* src, uint32_
 
 bool hdd_image_flush(hdd_image_t* img)
 {
+	if (img->read_only)
+		return true;
 	if (img->kind == HDD_IMAGE_CHD)
 		return chd_flush(img);
 	return filestream_flush(img->fp) == 0;

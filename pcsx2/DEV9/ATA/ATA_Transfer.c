@@ -363,7 +363,7 @@ static bool ata_io_write(ata_state_t* ata, bool take_request)
 	ata_write_entry_t entry;
 	uint64_t imagePos;
 
-	if (!ata_write_queue_dequeue(&ata->writeQueue, &entry))
+	if (ata->readOnly || !ata_write_queue_dequeue(&ata->writeQueue, &entry))
 	{
 		/* A swap rather than a store: a request ata_close() set after
 		 * the failed dequeue is read here, and with it the ioClose it

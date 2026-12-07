@@ -96,9 +96,13 @@ retro_log_printf_t log_cb = quiet;
 void dev9Irq(int cycles) { (void)cycles; }
 
 static ata_state_t* the_ata;
-ata_state_t* ata_new(void) { the_ata = (ata_state_t*)calloc(1, 64); return the_ata; }
+ata_state_t* ata_new(void) { the_ata = (ata_state_t*)calloc(1, sizeof(*the_ata)); return the_ata; }
 void ata_free(ata_state_t* ata) { free(ata); }
-int ata_open(ata_state_t* ata, const char* hddPath, uint64_t size_sectors) { (void)ata; (void)hddPath; (void)size_sectors; return -1; }
+int ata_open(ata_state_t* ata, const char* hddPath, uint64_t size_sectors, bool read_only)
+{
+	(void)ata; (void)hddPath; (void)size_sectors; (void)read_only;
+	return -1;
+}
 void ata_close(ata_state_t* ata) { (void)ata; }
 bool ata_load_hdd_id(ata_state_t* ata, const char* path) { (void)ata; (void)path; return false; }
 void ata_hard_reset(ata_state_t* ata) { (void)ata; }

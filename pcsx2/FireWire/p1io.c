@@ -259,6 +259,7 @@ typedef struct storage
 	hdd_image_t* img;
 	RFILE* raw;
 	u64 size;
+	bool read_only;
 	int tried;
 	int is_cf;
 	fat_file fat;
@@ -618,8 +619,7 @@ static void storage_close(storage* s)
 	s->tried = 0;
 }
 
-/* Opened at the first use, read and write; a raw image that cannot be
- * written is read. */
+/* Opened at first use. A primary raw image that cannot be written is read. */
 static int storage_open(storage* s)
 {
 	if (s->tried)
@@ -629,14 +629,15 @@ static int storage_open(storage* s)
 		return 0;
 	if (hdd_image_kind(s->path) != HDD_IMAGE_RAW)
 	{
-		s->img = hdd_image_open(s->path);
+		s->img = hdd_image_open(s->path, s->read_only);
 		if (s->img)
 			s->size = hdd_image_size(s->img);
 	}
 	else
 	{
-		s->raw = filestream_open(s->path, RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING,
-			RETRO_VFS_FILE_ACCESS_HINT_NONE);
+		if (!s->read_only)
+			s->raw = filestream_open(s->path, RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING,
+				RETRO_VFS_FILE_ACCESS_HINT_NONE);
 		if (!s->raw)
 			s->raw = filestream_open(s->path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
 		if (s->raw)
@@ -1046,6 +1047,8 @@ static int write_sectors(storage* s, u32 sector, u32 count, u32 source, u32 stat
 		queue_status(status_offset, 0);
 		return 1;
 	}
+	if (s->read_only)
+		return 0;
 	if (bytes > 16u * 1024 * 1024 || !(data = (u8*)malloc((size_t)bytes)))
 		return 0;
 	ok = fw_host_iop_read(source, data, (u32)bytes) && storage_rw(s, (u64)sector * SECTOR_SIZE, data, (u32)bytes, 1);
@@ -2046,6 +2049,7 @@ static void set_storage_paths(p1io* io)
 	io->hdd.is_cf = 0;
 	io->cf.path = io->desc.cf_image;
 	io->cf.is_cf = 1;
+	io->hdd.read_only = io->cf.read_only = !emu_persistence_allowed();
 }
 
 p1io* p1io_create(const py1_desc* d, p1io_input_source input)

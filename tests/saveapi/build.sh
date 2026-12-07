@@ -47,7 +47,7 @@ fi
 
 TRACE=${LRPS2_SAVEAPI_TRACE:-"$SCRATCH/syscalls.log"}
 test_status=0
-timeout 300 strace -f -y -s 1024 -e trace=%file,write,pwrite64 -o "$TRACE" \
+timeout 300 strace -f -y -s 1024 -e trace=%file,write,pwrite64,ftruncate,fallocate -o "$TRACE" \
 	"$SCRATCH/saveapi" "$CORE" "$SCRATCH" || test_status=$?
 
 # Hybrid VFS resolves native paths without frontend callbacks. Count every
@@ -176,4 +176,39 @@ if [ "${LRPS2_SAVEAPI_CARD_OPS:-}" = 1 ]; then
 		}
 	' "$TRACE" || audit_status=1
 fi
+for mode in hdd-missing-primary hdd-missing-secondary hdd-existing-secondary hdd-python2-secondary hdd-runtime-secondary; do
+	awk -v mode="$mode" -v path="$SCRATCH/$mode/pcsx2/DEV9hdd.raw" '
+		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN " mode "\\n\"") { begin = NR }
+		/ write\(1[<,]/ && index($0, "\"saveapi LOADED " mode "\\n\"") { loaded = NR }
+		/ write\(1[<,]/ && index($0, "\"saveapi REOPEN " mode "\\n\"") { reopen = NR }
+		/ write\(1[<,]/ && index($0, "\"saveapi END " mode "\\n\"") { end = NR }
+		begin && !end && (index($0, "\"" path "\"") || index($0, "<" path ">")) {
+			if ($0 ~ / (open|openat)\(/ && /O_RDONLY/ && / = [0-9]+</) {
+				if (!loaded) boot_reads++
+				if (reopen) reopen_reads++
+			}
+			if ($0 ~ / (write|pwrite64|creat|truncate|ftruncate|fallocate|unlink|unlinkat|rename|renameat|renameat2)\(/ ||
+			    ($0 ~ / (open|openat)\(/ && /O_(CREAT|TRUNC|WRONLY|RDWR)/)) {
+				mutations++
+				if (reopen) reopen_mutations++
+			}
+		}
+		END {
+			printf "audit %s: boot read opens %u, runtime read opens %u, mutation attempts %u (runtime %u)\n",
+				mode, boot_reads, reopen_reads, mutations, reopen_mutations
+			if (!begin || !loaded || !end)
+				exit 1
+			if (mode == "hdd-missing-primary")
+				exit !mutations
+			if (mode == "hdd-missing-secondary")
+				exit !!mutations
+			if (mode == "hdd-runtime-secondary")
+				exit !reopen || mutations
+			if (mode == "hdd-existing-secondary")
+				exit !boot_reads || !reopen_reads || mutations
+			exit !boot_reads || mutations
+		}
+	' "$TRACE" || audit_status=1
+done
+
 [ "$test_status" -eq 0 ] && [ "$audit_status" -eq 0 ]

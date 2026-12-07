@@ -19,6 +19,7 @@
 
 #include "DEV9/ATA/HddImage.h"
 #include "images.h"
+#include "../persistence_audit.h"
 
 static void quiet(enum retro_log_level level, const char* fmt, ...)
 {
@@ -84,13 +85,60 @@ static int image_is(hdd_image_t* img, const uint8_t* want, uint64_t size)
 	return 1;
 }
 
+static bool file_unchanged(const char* path, const uint8_t* before, long len)
+{
+	uint8_t* after = NULL;
+	long after_len;
+	const bool same = read_file(path, &after, &after_len) &&
+		len == after_len && memcmp(before, after, (size_t)len) == 0;
+	free(after);
+	return same;
+}
+
+static void test_read_only(const char* path, const char* overlay, const uint8_t* want, uint64_t size)
+{
+	uint8_t* before = NULL;
+	uint8_t* ovl_before = NULL;
+	long len, ovl_len;
+	uint8_t sector[512];
+	unsigned i;
+
+	if (!read_file(path, &before, &len) ||
+		(overlay && file_size(overlay) >= 0 && !read_file(overlay, &ovl_before, &ovl_len)))
+		check(0, "snapshot backing files");
+	else
+	{
+		memset(sector, 0x57, sizeof(sector));
+		audit_persistence(true);
+		for (i = 0; i < 2; i++)
+		{
+			hdd_image_t* img = hdd_image_open(path, true);
+			check(img && image_is(img, want, size), "write-protected disk: all sectors read on open/reopen");
+			if (img)
+			{
+				check(!hdd_image_write(img, 0, sector, sizeof(sector)), "write-protected disk: write refused");
+				check(hdd_image_flush(img), "write-protected disk: flush succeeds");
+				hdd_image_close(img);
+			}
+		}
+		check(!persistence_attempts && persistence_read_opens, "open/write/flush/close: no mutation attempts");
+		audit_persistence(false);
+		check(file_unchanged(path, before, len), "base file is byte-identical");
+		if (overlay)
+			check(ovl_before ? file_unchanged(overlay, ovl_before, ovl_len) : file_size(overlay) < 0,
+				ovl_before ? "existing overlay is byte-identical" : "absent overlay stays absent");
+	}
+	free(before);
+	free(ovl_before);
+}
+
 static void test_kind(void)
 {
 	check(hdd_image_kind("a/b/DEV9hdd.vhd") == HDD_IMAGE_VHD &&
 		hdd_image_kind("DEV9HDD.CHD") == HDD_IMAGE_CHD &&
 		hdd_image_kind("DEV9hdd.raw") == HDD_IMAGE_RAW &&
 		hdd_image_kind("noext") == HDD_IMAGE_RAW, "kind by extension: .vhd, .chd, anything else raw");
-	check(hdd_image_open("DEV9hdd.raw") == NULL, "a raw image is not opened here");
+	check(hdd_image_open("DEV9hdd.raw", false) == NULL, "a raw image is not opened here");
 }
 
 static void test_fixed_vhd(const char* dir)
@@ -107,7 +155,7 @@ static void test_fixed_vhd(const char* dir)
 	sprintf(path, "%s/fixed.vhd", dir);
 	img_write_fixed_vhd(path, data, size);
 
-	img = hdd_image_open(path);
+	img = hdd_image_open(path, false);
 	check(img && hdd_image_size(img) == size, "fixed VHD: opens, the size its footer gives");
 	if (!img)
 		return;
@@ -120,9 +168,10 @@ static void test_fixed_vhd(const char* dir)
 	hdd_image_close(img);
 	check(file_size(path) == (long)(size + 512), "fixed VHD: the file stays its data and footer");
 
-	img = hdd_image_open(path);
+	img = hdd_image_open(path, false);
 	check(img && image_is(img, data, size), "fixed VHD: the write is there after a reopen");
 	hdd_image_close(img);
+	test_read_only(path, NULL, data, size);
 	free(data);
 }
 
@@ -142,7 +191,7 @@ static void test_dynamic_vhd(const char* dir)
 	img_write_dynamic_vhd(path, size, block);
 	before = file_size(path);
 
-	img = hdd_image_open(path);
+	img = hdd_image_open(path, false);
 	check(img && hdd_image_size(img) == size, "dynamic VHD: opens, the size its footer gives");
 	if (!img)
 		return;
@@ -181,7 +230,7 @@ static void test_dynamic_vhd(const char* dir)
 		free(file);
 	}
 
-	img = hdd_image_open(path);
+	img = hdd_image_open(path, false);
 	check(img && image_is(img, want, size), "dynamic VHD: the writes are there after a reopen");
 	if (img)
 	{
@@ -192,10 +241,11 @@ static void test_dynamic_vhd(const char* dir)
 		hdd_image_close(img);
 		check(file_size(path) == before + 3 * (512 + (long)block),
 			"dynamic VHD: a write to a block it has does not grow the file");
-		img = hdd_image_open(path);
+		img = hdd_image_open(path, false);
 		check(img && image_is(img, want, size), "dynamic VHD: and reads back");
 		hdd_image_close(img);
 	}
+	test_read_only(path, NULL, want, size);
 	free(want);
 
 	/* A differencing disk needs a parent: refused. */
@@ -207,7 +257,7 @@ static void test_dynamic_vhd(const char* dir)
 		fwrite(f, 1, 512, fp);
 		fwrite(f, 1, 512, fp);
 		fclose(fp);
-		check(hdd_image_open(path) == NULL, "differencing VHD: refused");
+		check(hdd_image_open(path, false) == NULL, "differencing VHD: refused");
 	}
 }
 
@@ -234,9 +284,11 @@ static void test_chd(const char* dir)
 	sprintf(ovl, "%s/disk.chd" HDD_IMAGE_OVERLAY_SUFFIX, dir);
 	remove(ovl);
 	img_write_chd(path, data, size, hunk, 1);
+	test_read_only(path, ovl, data, size);
+	remove(ovl);
 	read_file(path, &chd_before, &chd_len);
 
-	img = hdd_image_open(path);
+	img = hdd_image_open(path, false);
 	check(img && hdd_image_size(img) == size, "CHD: opens, the size of its disk");
 	if (!img)
 		return;
@@ -263,9 +315,10 @@ static void test_chd(const char* dir)
 	free(chd_after);
 	check(file_size(ovl) > 0, "CHD: the writes are in <image>.overlay");
 
-	img = hdd_image_open(path);
+	img = hdd_image_open(path, false);
 	check(img && image_is(img, want, size), "CHD: the writes are there after a reopen");
 	hdd_image_close(img);
+	test_read_only(path, ovl, want, size);
 
 	/* The overlay of another image: refused, and left alone. */
 	sprintf(other, "%s/other.chd", dir);
@@ -283,7 +336,7 @@ static void test_chd(const char* dir)
 			fwrite(o, 1, (size_t)olen, f);
 			fclose(f);
 		}
-		check(hdd_image_open(other) == NULL, "CHD: an overlay made for another image is refused");
+		check(hdd_image_open(other, false) == NULL, "CHD: an overlay made for another image is refused");
 		read_file(other_ovl, &o2, &olen2);
 		check(olen == olen2 && memcmp(o, o2, (size_t)olen) == 0, "CHD: and is left as it was");
 		free(o);
@@ -306,7 +359,7 @@ static int tool(int argc, char** argv)
 	uint64_t off, size;
 	int ok = 1;
 
-	if (argc < 4 || !(img = hdd_image_open(argv[2])))
+	if (argc < 4 || !(img = hdd_image_open(argv[2], false)))
 		return 2;
 	size = hdd_image_size(img);
 	if (!strcmp(argv[1], "cat"))

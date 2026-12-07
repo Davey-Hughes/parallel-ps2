@@ -568,12 +568,15 @@ static const char* dev9_ensure_hdd_image(u32 size_sectors)
 			return names[i];
 		}
 	}
-	pcsx2_path_join(path, PCSX2_PATH_MAX, EmuFolders.Settings, "DEV9hdd.raw");
-	if (!path_is_valid(path))
+	if (emu_persistence_allowed())
 	{
-		log_cb(RETRO_LOG_INFO, "DEV9: creating HDD image '%s'\n", path);
-		if (hdd_create(path, (u64)size_sectors * 512) != 0)
-			log_cb(RETRO_LOG_ERROR, "DEV9: failed to create HDD image '%s'\n", path);
+		pcsx2_path_join(path, PCSX2_PATH_MAX, EmuFolders.Settings, "DEV9hdd.raw");
+		if (!path_is_valid(path))
+		{
+			log_cb(RETRO_LOG_INFO, "DEV9: creating HDD image '%s'\n", path);
+			if (hdd_create(path, (u64)size_sectors * 512) != 0)
+				log_cb(RETRO_LOG_ERROR, "DEV9: failed to create HDD image '%s'\n", path);
+		}
 	}
 	free(path);
 	return "DEV9hdd.raw";

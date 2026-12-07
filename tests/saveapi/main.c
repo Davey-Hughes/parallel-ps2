@@ -78,6 +78,8 @@ static bool s_clear_flags;
 static bool s_clear_storage;
 static bool s_bad_set;
 static unsigned s_sets;
+static const char* s_hdd_option;
+static bool s_hdd_update;
 static char s_save_dir[1100];
 static retro_save_can_snapshot_t s_can_snapshot;
 
@@ -293,6 +295,10 @@ static bool sa_environment(unsigned cmd, void* data)
 				var->value = "Software (SW)";
 			else if (!strcmp(var->key, "pcsx2_fastboot"))
 				var->value = "disabled";
+			else if (!strcmp(var->key, "pcsx2_dev9_hdd"))
+				var->value = s_hdd_option;
+			else if (s_hdd_option && !strcmp(var->key, "pcsx2_dev9_hdd_size"))
+				var->value = "8 GiB";
 			else if (!strcmp(var->key, "pcsx2_shared_memory_cards"))
 				var->value = !s_test_cards || s_shared_cards ? "enabled" : "disabled";
 			else if (!strcmp(var->key, "pcsx2_multitap") && s_card_case == SA_MULTITAP)
@@ -314,7 +320,8 @@ static bool sa_environment(unsigned cmd, void* data)
 			}
 			return var->value != NULL;
 		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
-			*(bool*)data = false;
+			*(bool*)data = s_hdd_update;
+			s_hdd_update = false;
 			return true;
 		default:
 			return false;
@@ -645,6 +652,82 @@ setup_failed:
 	return false;
 }
 
+static bool test_hdd(const struct sa_core* core, const char* scratch,
+	const struct sa_case* test, bool existing, bool python2, bool runtime_only)
+{
+	struct retro_game_info info;
+	char path[1100], desc[1100];
+	bool loaded, ok;
+	unsigned i;
+	FILE* f;
+	struct stat st;
+
+	s_case = test;
+	s_gets = s_sets = s_frames = 0;
+	s_bad_get = s_bad_set = false;
+	sprintf(s_system_dir, "%s/%s", scratch, test->name);
+	if (sa_mkdir(s_system_dir) || !sa_prepare_boot(s_system_dir))
+		return false;
+	sprintf(path, "%s/pcsx2/DEV9hdd.raw", s_system_dir);
+	if (existing && !sa_write_image(path, 0x57, 32))
+		return false;
+	if (python2)
+	{
+		sprintf(desc, "%s/board.py2", s_system_dir);
+		f = fopen(desc, "wb");
+		if (!f)
+			return false;
+		ok = fputs("[Game]\nHddImagePath=pcsx2/DEV9hdd.raw\n", f) >= 0;
+		if (fclose(f) || !ok)
+			return false;
+		memset(&info, 0, sizeof(info));
+		info.path = desc;
+	}
+	s_hdd_option = runtime_only ? "disabled" : "enabled";
+	sa_marker("BEGIN");
+	core->init();
+	s_loading = true;
+	loaded = core->load(python2 ? &info : NULL);
+	s_loading = false;
+	sa_marker("LOADED");
+	if (loaded)
+	{
+		for (i = 0; i < 8; i++)
+			core->run();
+		if (runtime_only || (existing && !python2))
+		{
+			if (!runtime_only)
+			{
+				s_hdd_option = "disabled";
+				s_hdd_update = true;
+				for (i = 0; i < 8; i++)
+					core->run();
+			}
+			sa_marker("REOPEN");
+			s_hdd_option = "enabled";
+			s_hdd_update = true;
+			for (i = 0; i < 8; i++)
+				core->run();
+		}
+		core->unload();
+	}
+	core->deinit();
+	sa_marker("END");
+	s_hdd_option = NULL;
+	s_hdd_update = false;
+	ok = loaded && s_gets == 1 && !s_bad_get;
+	if (existing)
+		ok = sa_image_is(path, 0x57, 65536, false) && ok;
+	else
+	{
+		const bool present = stat(path, &st) == 0;
+		ok = (test->allow_dirs ? present && st.st_size > 0 : !present && errno == ENOENT) && ok;
+	}
+	printf("%s %s: loaded %u, frames %u\n",
+		ok ? "ok" : "FAIL", test->name, (unsigned)loaded, s_frames);
+	return ok;
+}
+
 int main(int argc, char** argv)
 {
 	static const struct sa_case reuse[] = {
@@ -659,6 +742,13 @@ int main(int argc, char** argv)
 		{ "cards-no-flags", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
 		{ "cards-no-storage", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
 		{ "cards-legacy", RETRO_SAVE_INSTANCE_SECONDARY, false, false, true }
+	};
+	static const struct sa_case hdd[] = {
+		{ "hdd-missing-primary", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
+		{ "hdd-missing-secondary", RETRO_SAVE_INSTANCE_SECONDARY, true, false, false },
+		{ "hdd-existing-secondary", RETRO_SAVE_INSTANCE_SECONDARY, true, false, false },
+		{ "hdd-python2-secondary", RETRO_SAVE_INSTANCE_SECONDARY, true, false, false },
+		{ "hdd-runtime-secondary", RETRO_SAVE_INSTANCE_SECONDARY, true, false, false }
 	};
 	static const struct
 	{
@@ -741,5 +831,8 @@ int main(int argc, char** argv)
 			ok = false;
 	if (ok)
 		puts("saveapi: startup, resident-core reuse and card descriptors passed");
+	for (i = 0; i < sizeof(hdd) / sizeof(hdd[0]); i++)
+		if (!test_hdd(&core, argv[2], &hdd[i], i == 2 || i == 3, i == 3, i == 4))
+			ok = false;
 	return ok ? 0 : 1;
 }

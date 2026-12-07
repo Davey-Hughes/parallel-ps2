@@ -40,6 +40,11 @@ void ata_hdd_flush_cache(ata_state_t* ata) /* Can't when DRQ set */
 {
 	if (!ata_pre_cmd(ata))
 		return;
+	if (ata->readOnly)
+	{
+		ata_post_cmd_no_data(ata);
+		return;
+	}
 	log_cb(RETRO_LOG_DEBUG, "DEV9: HDD_FlushCache\n");
 
 	ata->awaitFlush = true;

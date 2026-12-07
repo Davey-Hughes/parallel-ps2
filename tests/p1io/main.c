@@ -108,9 +108,10 @@ int hdd_image_kind(const char* path)
 	(void)path;
 	return HDD_IMAGE_RAW;
 }
-hdd_image_t* hdd_image_open(const char* path)
+hdd_image_t* hdd_image_open(const char* path, bool read_only)
 {
 	(void)path;
+	(void)read_only;
 	return NULL;
 }
 void hdd_image_close(hdd_image_t* img)
@@ -781,6 +782,61 @@ static void test_board_storage(const u8* hdd)
 	board_close();
 }
 
+static void test_protected_storage(int cf)
+{
+	static const char hdd_desc[] = "[Game]\nHddImagePath=protected.img\n";
+	static const char cf_desc[] = "[Game]\nCfImagePath=protected.img\n";
+	const u32 op = cf ? 0x390 : 0x3a0;
+	const u32 status = cf ? 0x50000 : 0x60000;
+	u32 cmd[4] = { 0, 0, 2, 0x10000 };
+	u32 st;
+	py1_desc d;
+	u8* want;
+	void *before = NULL, *after = NULL;
+	int64_t len, after_len;
+	int i;
+
+	printf("the write-protected board's %s\n", cf ? "FAT-backed CF file" : "raw HDD");
+	if (cf)
+		want = make_fat(tmp_path("protected.img"), 12, 0, 2048);
+	else
+		make_hdd(tmp_path("protected.img"), &want);
+	if (!filestream_read_file(tmp_path("protected.img"), &before, &len) ||
+		!py1_parse(cf ? cf_desc : hdd_desc,
+		cf ? sizeof(cf_desc) - 1 : sizeof(hdd_desc) - 1, s_dir, &d))
+	{
+		check(0, "prepare board storage descriptor and backing file");
+		goto done;
+	}
+	persistence_allowed = false;
+	audit_persistence(true);
+	for (i = 0; i < 2; i++)
+	{
+		board_attach(&d);
+		memset(iopMem->Main + 0x10000, 0xce, 1024);
+		cmd[0] = 2;
+		send_block(0xfffe, op, cmd, 4);
+		check(!drain_status(status, &st), "guest write does not report success");
+		cmd[0] = 0;
+		send_block(0xfffe, op, cmd, 4);
+		check(!memcmp(iopMem->Main + 0x10000, want, 1024), "guest read returns existing sectors after rejected write");
+		psxRegs.cycle += 10000000;
+		FWinterrupt();
+		drain_all();
+		board_close();
+	}
+	check(!persistence_attempts && persistence_read_opens == 2, "lazy open, guest I/O, close and reopen make no mutation attempts");
+	audit_persistence(false);
+	persistence_allowed = true;
+	check(filestream_read_file(d.hdd_image[0] ? d.hdd_image : d.cf_image, &after, &after_len) &&
+		len == after_len && !memcmp(before, after, (size_t)len), "descriptor backing file stays byte-identical");
+done:
+	free(before);
+	free(after);
+	remove(tmp_path("protected.img"));
+	free(want);
+}
+
 static void test_board_memories(void)
 {
 	u32 cmd[8], st = 0, rx[8];
@@ -1147,6 +1203,8 @@ int main(void)
 	test_desc();
 	make_hdd(tmp_path("hdd.img"), &hdd);
 	test_board_storage(hdd);
+	test_protected_storage(0);
+	test_protected_storage(1);
 	test_board_memories();
 	test_transient_board(false);
 	test_transient_board(true);
