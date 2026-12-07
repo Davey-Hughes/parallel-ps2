@@ -2000,6 +2000,8 @@ int main(int argc, char** argv)
 #ifdef VN_ALLOC_COUNT
 	vn_alloc_poison = getenv("VN_POISON_ALLOCS") != NULL;
 #endif
+	if (getenv("VN_SAVE_INSTANCE"))
+		puts("saveapi cache audit begin");
 	h = vn_dlopen(argv[1]);
 	if (!h)
 		VN_FAIL("cannot load %s", argv[1]);

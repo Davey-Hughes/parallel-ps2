@@ -7,12 +7,48 @@ DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$DIR/../.." && pwd)
 INC=${LRPS2_SAVEAPI_INCLUDE:-"$ROOT/libretro/libretro-common/include"}
 CORE=${LRPS2_CORE:-"$ROOT/pcsx2_libretro.so"}
+case "$CORE" in /*) ;; *) CORE="$PWD/$CORE" ;; esac
 WORK=${LRPS2_CACHE_WORK:-$(mktemp -d)}
 if [ -z "${LRPS2_CACHE_WORK:-}" ]; then
 	trap 'rm -rf "${WORK:?}"' EXIT
 fi
 WORK=$(CDPATH= cd -- "$WORK" && pwd -P)
 grep -q '^#define RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE ' "$INC/libretro.h"
+
+trace_command()
+{
+	limit=$1
+	trace_file=$2
+	shift 2
+	timeout "$limit" strace -f -y -s 512 \
+		-e trace=%file,write,writev,pwrite64,pwritev,pwritev2,ftruncate,fallocate,fsync,fdatasync,fchmod,fchown,fsetxattr,fremovexattr,copy_file_range,splice,sendfile,mmap,mmap2 \
+		-o "$trace_file" "$@"
+}
+
+audit_trace()
+{
+	awk -v key="$1" -v root="$WORK" -v cache="$2" -v cwd="$3" \
+		-v diagnostic="$4" -v mode="$5" -f "$DIR/cache-audit.awk" "$6"
+}
+
+# A failed mkdir on the cache root, a failed rmdir, and successful
+# create/remove pairs outside the cache. None leaves a changed file.
+probe="$WORK/audit-probe"
+mkdir -p "$probe/cache" "$probe/tmp"
+(
+	cd "$probe"
+	trace_command 30 "$WORK/audit-probe.trace" sh -ec '
+		printf "saveapi cache audit begin\n"
+		if mkdir "$1/cache" 2>/dev/null; then exit 1; fi
+		mkdir transient
+		rmdir transient
+		if rmdir missing 2>/dev/null; then exit 1; fi
+		: > tmp/disposable
+		rm tmp/disposable
+	' probe "$probe"
+) >"$WORK/audit-probe.log" 2>&1
+audit_trace audit-probe "$probe/cache" "$probe" "$WORK/audit-probe.log" probe "$WORK/audit-probe.trace"
+
 ${CC:-cc} -std=c99 -pedantic -Wall -O2 ${CFLAGS:-} -I "$INC" \
 	-isystem "$ROOT/3rdparty/vulkan-headers/include" \
 	-o "$WORK/vknegotiate" "$ROOT/tests/vknegotiate/main.c" -ldl -lpthread
@@ -33,7 +69,7 @@ for backend in vk pgs sw; do
 		key="$backend-$lane"
 		system="$WORK/$key"
 		cache="$system/pcsx2/cache"
-		mkdir -p "$cache" "$system/pcsx2/bios"
+		mkdir -p "$cache" "$system/pcsx2/bios" "$system/tmp"
 		instance=secondary
 		options=
 		if [ "$lane" = primary ]; then
@@ -56,11 +92,14 @@ for backend in vk pgs sw; do
 		cp -R "$cache" "$system/before"
 		trace="$WORK/$key.trace"
 		log="$WORK/$key.log"
-		if ! VN_SAVE_INSTANCE="$instance" VN_RENDERER="$renderer" LRPS2_BIOS="$WORK/$bios.bin" \
-			VN_OPTIONS="$options" VN_OPTIONS_AT='16:pcsx2_disable_shader_cache=disabled;pcsx2_deinterlace_mode=Bob BFF' \
-			VN_VERBOSE=1 VN_FRAMES=45 VN_HASH_IMAGE=1 VN_COUNT_PIPELINES=1 VN_IDLE_BIOS=1 \
-			timeout 300 strace -f -y -s 512 -e trace=%file,write,pwrite64,ftruncate,fallocate \
-			-o "$trace" "$WORK/vknegotiate" "$CORE" "$system" v2 >"$log" 2>&1 ||
+		if ! (
+			cd "$system"
+			export TMPDIR="$system/tmp" TMP="$system/tmp" TEMP="$system/tmp"
+			export VN_SAVE_INSTANCE="$instance" VN_RENDERER="$renderer" LRPS2_BIOS="$WORK/$bios.bin"
+			export VN_OPTIONS="$options" VN_OPTIONS_AT='16:pcsx2_disable_shader_cache=disabled;pcsx2_deinterlace_mode=Bob BFF'
+			export VN_VERBOSE=1 VN_FRAMES=45 VN_HASH_IMAGE=1 VN_COUNT_PIPELINES=1 VN_IDLE_BIOS=1
+			trace_command 300 "$trace" "$WORK/vknegotiate" "$CORE" "$system" v2
+		) >"$log" 2>&1 ||
 			! grep -q "Save API instance: $instance" "$log" ||
 			! grep -q 'options refreshed at run 16' "$log" ||
 			! grep -q 'image: .*hash ' "$log" ||
@@ -69,18 +108,7 @@ for backend in vk pgs sw; do
 			echo "FAIL: $key did not boot, draw and close through Save API"
 			exit 1
 		fi
-		if ! awk -v key="$key" -v root="$cache/" -v lane="$lane" '
-			index($0, "\"" root) || index($0, "<" root) {
-				if (/ (creat|unlink|unlinkat|rename|renameat|renameat2|truncate|ftruncate|fallocate|write|pwrite64)\(/ ||
-				    (/ (open|openat)\(/ && /O_(CREAT|TRUNC|WRONLY|RDWR)/))
-					mutations++;
-				else if (/ (open|openat)\(/ && /O_RDONLY/)
-					reads++;
-			}
-			END {
-				printf "%s: %u cache read opens, %u mutation attempts\n", key, reads, mutations;
-				exit (lane == "primary" ? !mutations : mutations || reads);
-			}' "$trace"; then
+		if ! audit_trace "$key" "$cache" "$system" "$log" "$instance" "$trace"; then
 			fail=1
 		fi
 		if [ "$lane" = primary ]; then
