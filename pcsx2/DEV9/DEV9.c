@@ -47,7 +47,7 @@ dev9Struct dev9;
 /* #define HDD_48BIT */
 
 /* clang-format off */
-u8 eeprom[] = {
+static const u8 eeprom_defaults[] = {
 	/* 0x6D, 0x76, 0x63, 0x61, 0x31, 0x30, 0x08, 0x01, */
 	0x76, 0x6D, 0x61, 0x63, 0x30, 0x31, 0x07, 0x02,
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -60,9 +60,10 @@ u8 eeprom[] = {
 };
 /* clang-format on */
 
-/* eeprom.dat, in the working directory, mapped over the built-in EEPROM
- * when it is there and holds all 64 bytes. */
-#define EEPROM_BYTES 64
+#define EEPROM_BYTES sizeof(eeprom_defaults)
+static u16 eeprom_primary[EEPROM_BYTES / sizeof(u16)];
+static u16 eeprom_session[EEPROM_BYTES / sizeof(u16)];
+static bool eeprom_primary_initialized;
 #ifdef _WIN32
 static HANDLE hEeprom = INVALID_HANDLE_VALUE;
 static HANDLE mapping;
@@ -71,6 +72,36 @@ static int hEeprom = -1;
 #endif
 
 static bool isRunning = false;
+
+/* The session owns these bytes; no file handle survives the read. */
+static void eeprom_load_session(void)
+{
+	bool loaded = false;
+#ifdef _WIN32
+	HANDLE fd = CreateFileW(L"eeprom.dat", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+		FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (fd != INVALID_HANDLE_VALUE)
+	{
+		DWORD got;
+		loaded = GetFileType(fd) == FILE_TYPE_DISK &&
+			ReadFile(fd, eeprom_session, EEPROM_BYTES, &got, NULL) && got == EEPROM_BYTES;
+		CloseHandle(fd);
+	}
+#elif defined(HAVE_MMAN)
+	/* A FIFO must not block before we can check the opened file's type. */
+	int fd = open("eeprom.dat", O_RDONLY | O_NONBLOCK, 0);
+	if (fd >= 0)
+	{
+		struct stat st;
+		loaded = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)EEPROM_BYTES &&
+			read(fd, eeprom_session, EEPROM_BYTES) == (ssize_t)EEPROM_BYTES;
+		close(fd);
+	}
+#endif
+	if (!loaded)
+		memcpy(eeprom_session, eeprom_defaults, EEPROM_BYTES);
+	dev9.eeprom = eeprom_session;
+}
 
 /* What a game reads of the EEPROM: the file's when it can be mapped
  * whole, else the built-in one. A map that failed, or of a file shorter
@@ -82,7 +113,17 @@ static void eeprom_map(void)
 #if !defined(_WIN32) && defined(HAVE_MMAN)
 	struct stat st;
 #endif
-	dev9.eeprom = (u16*)eeprom;
+	if (!emu_persistence_allowed())
+	{
+		eeprom_load_session();
+		return;
+	}
+	if (!eeprom_primary_initialized)
+	{
+		memcpy(eeprom_primary, eeprom_defaults, EEPROM_BYTES);
+		eeprom_primary_initialized = true;
+	}
+	dev9.eeprom = eeprom_primary;
 #ifdef _WIN32
 	hEeprom = CreateFileW(L"eeprom.dat", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, NULL);
 	if (hEeprom == INVALID_HANDLE_VALUE)
@@ -108,7 +149,7 @@ static void eeprom_map(void)
 	hEeprom = open("eeprom.dat", O_RDWR, 0);
 	if (hEeprom < 0)
 		return;
-	if (fstat(hEeprom, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= EEPROM_BYTES)
+	if (fstat(hEeprom, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)EEPROM_BYTES)
 	{
 		void* view = mmap(NULL, EEPROM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, hEeprom, 0);
 		if (view != MAP_FAILED)
@@ -124,27 +165,24 @@ static void eeprom_map(void)
 
 static void eeprom_unmap(void)
 {
-	if (dev9.eeprom && dev9.eeprom != (u16*)eeprom)
-	{
-#ifdef _WIN32
-		UnmapViewOfFile(dev9.eeprom);
-#elif defined(HAVE_MMAN)
-		munmap(dev9.eeprom, EEPROM_BYTES);
-#endif
-	}
-	dev9.eeprom = (u16*)eeprom;
 #ifdef _WIN32
 	if (mapping)
+	{
+		UnmapViewOfFile(dev9.eeprom);
 		CloseHandle(mapping);
-	mapping = NULL;
-	if (hEeprom != INVALID_HANDLE_VALUE)
 		CloseHandle(hEeprom);
-	hEeprom = INVALID_HANDLE_VALUE;
+		mapping = NULL;
+		hEeprom = INVALID_HANDLE_VALUE;
+	}
 #elif defined(HAVE_MMAN)
 	if (hEeprom >= 0)
+	{
+		munmap(dev9.eeprom, EEPROM_BYTES);
 		close(hEeprom);
-	hEeprom = -1;
+		hEeprom = -1;
+	}
 #endif
+	dev9.eeprom = NULL;
 }
 
 /* The HDD image's path, UTF-8, under the settings folder unless given

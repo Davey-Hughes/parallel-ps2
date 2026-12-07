@@ -9,6 +9,7 @@
 #include <file/file_path.h>
 #include <streams/file_stream.h>
 
+#include "Persistence.h"
 #include "fatimg.h"
 #include "DEV9/ATA/HddImage.h"
 
@@ -312,7 +313,7 @@ static int write_file(const char* path, const void* data, u32 size)
 {
 	char* dir;
 	int ok;
-	if (!path[0])
+	if (!path[0] || !emu_persistence_allowed())
 		return 0;
 	dir = (char*)malloc(PY1_PATH);
 	if (dir)

@@ -11,6 +11,7 @@
  */
 
 #include "../../pcsx2/CDVD/CDVD.c"
+#include "../persistence_audit.h"
 
 u32 BiosVersion = 0x0220;
 u32 BiosRegion = 2;
@@ -22,6 +23,8 @@ bool g_SkipBiosHack;
 retro_log_printf_t log_cb;
 static CDVD_API s_api;
 CDVD_API* CDVD = &s_api;
+static bool persistence_allowed = true;
+bool emu_persistence_allowed(void) { return persistence_allowed; }
 
 CDVD_SourceType CDVDsys_GetSourceType(void) { return CDVD_SOURCE_NODISC; }
 s32 DoCDVDdetectDiskType(void) { return 0; }
@@ -197,6 +200,55 @@ static void test_nvram_files(const char* dir)
 	remove(none);
 }
 
+static void test_transient_firmware(const char* dir, bool existing, bool explicit_path)
+{
+	static u8 nvm[NVRAM_SIZE];
+	static const u8 id[8] = {0x08, 0x00, 0x46, 0x01, 0x23, 0x45, 0x67, 0x89};
+	char nvmpath[PCSX2_PATH_MAX], mecpath[PCSX2_PATH_MAX];
+	u8 short_mec = 0x42;
+	u32 valid_mec = 0x00010203;
+	const NVMLayout* layout = getNvmLayout();
+
+	snprintf(BiosPath, sizeof(BiosPath), "%s/firmware.bin", dir);
+	snprintf(nvmpath, sizeof(nvmpath), "%s/%s.nvm", dir, explicit_path ? "board" : "firmware");
+	snprintf(mecpath, sizeof(mecpath), "%s/firmware.mec", dir);
+	remove(nvmpath);
+	remove(mecpath);
+	cdvd_set_nvram_files(explicit_path ? nvmpath : NULL, NULL);
+	BiosIsArcade = explicit_path;
+	cdvdCreateNewNVM();
+	memcpy(nvm, s_nvram, sizeof(nvm));
+	if (existing)
+	{
+		put(nvmpath, nvm, sizeof(nvm));
+		put(mecpath, &short_mec, sizeof(short_mec));
+	}
+	persistence_allowed = false;
+	audit_persistence(true);
+	cdvdLoadNVRAM();
+	expect(s_mecha_version == DEFAULT_MECHA_VERSION, "MEC default is available in RAM");
+	expect(!persistence_attempts, "MEC default makes no write or finalization attempt");
+	expect(existing ? same_file(mecpath, &short_mec, sizeof(short_mec)) : !path_is_valid(mecpath),
+		"short MEC is intact or missing MEC stays absent");
+	expect(!memcmp(s_nvram, nvm, sizeof(nvm)), "NVRAM loads or defaults in RAM");
+	scmd(0x13, id, sizeof(id));
+	expect(cdvd.SCMDResultBuff[0] == 0 && !memcmp(s_nvram + layout->ilinkId, id, sizeof(id)),
+		"guest i.Link ID update succeeds in RAM");
+	persistence_attempts = 0;
+	cdvdSaveNVRAM();
+	expect(!persistence_attempts, "NVRAM teardown makes no write or finalization attempt");
+	expect(existing ? same_file(nvmpath, nvm, sizeof(nvm)) : !path_is_valid(nvmpath),
+		"existing NVRAM is intact or missing NVRAM stays absent");
+	put(mecpath, &valid_mec, sizeof(valid_mec));
+	cdvdLoadNVRAM();
+	expect(s_mecha_version == valid_mec && !memcmp(s_nvram, nvm, sizeof(nvm)),
+		"next boot loads a complete MEC and fresh NVRAM");
+	audit_persistence(false);
+	persistence_allowed = true;
+	cdvd_set_nvram_files(NULL, NULL);
+	BiosIsArcade = false;
+}
+
 int main(int argc, char** argv)
 {
 	static const u8 id[8] = {0x08, 0x00, 0x46, 0x01, 0x23, 0x45, 0x67, 0x89};
@@ -235,6 +287,10 @@ int main(int argc, char** argv)
 
 	test_nvram(argc > 1 ? argv[1] : ".");
 	test_nvram_files(argc > 1 ? argv[1] : ".");
+	test_transient_firmware(argc > 1 ? argv[1] : ".", false, false);
+	test_transient_firmware(argc > 1 ? argv[1] : ".", true, false);
+	test_transient_firmware(argc > 1 ? argv[1] : ".", false, true);
+	test_transient_firmware(argc > 1 ? argv[1] : ".", true, true);
 
 	if (failures)
 	{

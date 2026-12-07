@@ -367,6 +367,20 @@ static bool sa_check_dir(const char* path, bool expected)
 	return false;
 }
 
+static bool sa_check_firmware(const char* ext, bool expected, long size)
+{
+	char path[1100];
+	struct stat st;
+	int ret;
+	sprintf(path, "%s/pcsx2/bios/saveapi.%s", s_system_dir, ext);
+	ret = stat(path, &st);
+	if (expected ? ret == 0 && st.st_size == size : ret != 0 && errno == ENOENT)
+		return true;
+	fprintf(stderr, "FAIL %s: expected %s to be %s\n",
+		s_case->name, path, expected ? "written in full" : "absent");
+	return false;
+}
+
 static bool test_instance_startup(const struct sa_core* core,
 	const char* scratch, const struct sa_case* test, bool boot)
 {
@@ -409,6 +423,7 @@ static bool test_instance_startup(const struct sa_core* core,
 	}
 	if (loaded)
 	{
+		ok = sa_check_firmware("mec", test->allow_dirs, 4) && ok;
 		for (i = 0; i < 8; i++)
 			core->run();
 		printf("saveapi %s: %u frames presented\n", test->name, s_frames);
@@ -418,6 +433,7 @@ static bool test_instance_startup(const struct sa_core* core,
 			ok = false;
 		}
 		core->unload();
+		ok = sa_check_firmware("nvm", test->allow_dirs, 1024) && ok;
 	}
 	core->deinit();
 	if (s_gets != 1 || s_bad_get || s_bad_set || ((!boot || !test->allow_dirs) && s_sets))

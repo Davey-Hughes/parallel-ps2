@@ -35,7 +35,7 @@ rm -f "$DIR/.san"
 LC="$ROOT/libretro/libretro-common"
 P="$ROOT/pcsx2"
 INC="-I $ROOT -I $P -I $ROOT/common -I $LC/include"
-SRC="$DIR/main.c $P/DEV9/DEV9.c $P/DEV9/flash.c $P/DEV9/smap.c \
+SRC="$DIR/main.c $P/DEV9/flash.c $P/DEV9/smap.c \
   $LC/file/file_path.c $LC/file/file_path_io.c $LC/compat/compat_strl.c $LC/compat/fopen_utf8.c \
   $LC/encodings/encoding_utf.c $LC/string/stdstring.c $LC/string/rstrtod.c $LC/time/rtime.c \
   $LC/streams/file_stream.c $LC/vfs/vfs_implementation.c"

@@ -23,6 +23,7 @@
 #include "../common/General.h"
 #include "EmuOptions.h"
 #include "GS/GSOptionEnums.h"
+#include "Persistence.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,10 +93,6 @@ void emu_config_fullpath_to_bios(const Pcsx2Config* cfg, char* out, size_t out_s
  * card is named by its whole path. */
 void emu_config_fullpath_to_mcd(const Pcsx2Config* cfg, char* out, size_t out_size, uint slot);
 bool emu_config_multitap_enabled(const Pcsx2Config* cfg, uint port);
-
-/* The libretro thread sets this before boot; writers read it through teardown. */
-void emu_set_persistence_allowed(bool allowed);
-bool emu_persistence_allowed(void);
 
 extern Pcsx2Config EmuConfig;
 

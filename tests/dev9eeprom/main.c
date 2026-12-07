@@ -12,6 +12,7 @@
 #include <libretro.h>
 #ifdef _WIN32
 #include <direct.h>
+#include <windows.h>
 #define chdir _chdir
 #define mkdir_dir(p) _mkdir(p)
 #else
@@ -19,17 +20,77 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <memmap.h>
 #define mkdir_dir(p) mkdir(p, 0755)
 #endif
 
 #include "DEV9/DEV9.h"
+#include "DEV9/DEV9mmio.h"
 #include "Config.h"
 #include "DEV9/ATA/ATA.h"
+#include "../persistence_audit.h"
+
+/* Count native EEPROM access requests even if the OS refuses them. */
+static unsigned writable_eeprom_requests;
+#ifdef _WIN32
+static HANDLE audit_eeprom_open(LPCWSTR path, DWORD access, DWORD sharing,
+	LPSECURITY_ATTRIBUTES security, DWORD disposition, DWORD flags, HANDLE template)
+{
+	if (access & GENERIC_WRITE)
+		writable_eeprom_requests++;
+	return CreateFileW(path, access, sharing, security, disposition, flags, template);
+}
+
+static LPVOID audit_eeprom_map(HANDLE file, DWORD access, DWORD high, DWORD low, SIZE_T size)
+{
+	if (access & FILE_MAP_WRITE)
+		writable_eeprom_requests++;
+	return MapViewOfFile(file, access, high, low, size);
+}
+
+static HANDLE audit_eeprom_mapping(HANDLE file, LPSECURITY_ATTRIBUTES security,
+	DWORD protection, DWORD high, DWORD low, LPCWSTR name)
+{
+	if (protection & PAGE_READWRITE)
+		writable_eeprom_requests++;
+	return CreateFileMappingW(file, security, protection, high, low, name);
+}
+
+#define CreateFileW audit_eeprom_open
+#define CreateFileMappingW audit_eeprom_mapping
+#define MapViewOfFile audit_eeprom_map
+#elif defined(HAVE_MMAN)
+static int audit_eeprom_open(const char* path, int flags, mode_t mode)
+{
+	if ((flags & O_ACCMODE) != O_RDONLY)
+		writable_eeprom_requests++;
+	return open(path, flags, mode);
+}
+
+static void* audit_eeprom_map(void* addr, size_t len, int prot, int flags, int fd, off_t offset)
+{
+	if ((prot & PROT_WRITE) && (flags & MAP_SHARED))
+		writable_eeprom_requests++;
+	return mmap(addr, len, prot, flags, fd, offset);
+}
+
+#define open audit_eeprom_open
+#define mmap audit_eeprom_map
+#endif
+#include "../../pcsx2/DEV9/DEV9.c"
+#undef CreateFileW
+#undef CreateFileMappingW
+#undef MapViewOfFile
+#undef open
+#undef mmap
 
 /* What DEV9.c, flash.c and smap.c reach outside themselves. */
 Pcsx2Config EmuConfig;
 struct EmuFoldersData EmuFolders;
 char BiosPath[16];
+static bool persistence_allowed = true;
+bool emu_persistence_allowed(void) { return persistence_allowed; }
 static void RETRO_CALLCONV quiet(enum retro_log_level level, const char* fmt, ...) { (void)level; (void)fmt; }
 retro_log_printf_t log_cb = quiet;
 void dev9Irq(int cycles) { (void)cycles; }
@@ -127,6 +188,174 @@ static unsigned boot_word0(void)
 	return word0;
 }
 
+static int same_file(const char* path, const unsigned char* bytes, size_t size)
+{
+	unsigned char buf[528];
+	FILE* f = fopen(path, "rb");
+	int same;
+	if (!f)
+		return 0;
+	same = fread(buf, 1, size, f) == size && !memcmp(buf, bytes, size) &&
+		fgetc(f) == EOF && !ferror(f);
+	fclose(f);
+	return same;
+}
+
+static void mutate_eeprom(void)
+{
+	u16 before = dev9.eeprom[0];
+	dev9.eeprom_state = EEPROM_TDATA;
+	dev9.eeprom_command = 1;
+	dev9.eeprom_address = dev9.eeprom_bit = 0;
+	DEV9write16(SPD_R_PIO_DATA, (before & 0x8000) ? 0x00c0 : 0x80c0);
+	check(dev9.eeprom[0] != before, "guest write changes the live EEPROM");
+}
+
+static void test_transient_eeprom(const unsigned char* full)
+{
+	enter_case("transient-none");
+	/* The writable primary fallback must not seed later secondary boots. */
+	DEV9init();
+	mutate_eeprom();
+	DEV9shutdown();
+	check(boot_word0() != BUILTIN_WORD0, "primary fallback keeps its guest mutation across boots");
+	persistence_allowed = false;
+	writable_eeprom_requests = 0;
+	check(boot_word0() == BUILTIN_WORD0, "transient fallback starts from original built-in bytes");
+	DEV9init();
+	mutate_eeprom();
+	DEV9shutdown();
+	check(boot_word0() == BUILTIN_WORD0 && !path_is_valid("eeprom.dat"),
+		"transient fallback mutations are discarded and no file is created");
+	leave_case();
+
+	enter_case("transient-whole");
+	write_file("eeprom.dat", full, 64);
+	DEV9init();
+	check(!memcmp(dev9.eeprom, full, 64), "all 64 EEPROM bytes load in transient mode");
+	mutate_eeprom();
+	DEV9shutdown();
+	check(same_file("eeprom.dat", full, 64), "transient mutation leaves existing EEPROM intact");
+	check(boot_word0() == (unsigned)(full[0] | (full[1] << 8)),
+		"a later boot reloads EEPROM from disk");
+#ifdef _WIN32
+	{
+		HANDLE reader = CreateFileW(L"eeprom.dat", GENERIC_READ, FILE_SHARE_READ,
+			NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		check(reader != INVALID_HANDLE_VALUE &&
+			boot_word0() == (unsigned)(full[0] | (full[1] << 8)),
+			"existing read-only sharing permits transient EEPROM load");
+		if (reader != INVALID_HANDLE_VALUE)
+			CloseHandle(reader);
+	}
+#endif
+	leave_case();
+
+	enter_case("transient-short");
+	write_file("eeprom.dat", full, 10);
+	check(boot_word0() == BUILTIN_WORD0 && same_file("eeprom.dat", full, 10),
+		"short EEPROM falls back without changing the file");
+	leave_case();
+
+#ifndef _WIN32
+	enter_case("transient-fifo");
+	if (mkfifo("eeprom.dat", 0644) == 0)
+	{
+		alarm(5);
+		check(boot_word0() == BUILTIN_WORD0, "transient FIFO falls back without blocking");
+		alarm(0);
+		remove("eeprom.dat");
+	}
+	leave_case();
+#endif
+	check(!writable_eeprom_requests, "no transient writable EEPROM open or shared map requested");
+	persistence_allowed = true;
+
+	enter_case("primary-write");
+	write_file("eeprom.dat", full, 64);
+	DEV9init();
+	mutate_eeprom();
+	DEV9shutdown();
+	check(writable_eeprom_requests >= 2 && !same_file("eeprom.dat", full, 64),
+		"primary EEPROM still requests a writable handle and shared map and persists its mutation");
+	leave_case();
+}
+
+static void flash_address(unsigned page)
+{
+	FLASHwrite32(FLASH_R_ADDR, 0x100, 4);
+	FLASHwrite32(FLASH_R_ADDR, page, 4);
+}
+
+static unsigned flash_read_first(unsigned page)
+{
+	FLASHwrite32(FLASH_R_CMD, SM_CMD_READ1, 4);
+	flash_address(page);
+	return FLASHread32(FLASH_R_DATA, 4);
+}
+
+static void flash_program(unsigned page, unsigned word)
+{
+	FLASHwrite32(FLASH_R_CMD, SM_CMD_WRITEDATA, 4);
+	flash_address(page);
+	FLASHwrite32(FLASH_R_DATA, word, 4);
+	FLASHwrite32(FLASH_R_CMD, SM_CMD_PROGRAMPAGE, 4);
+}
+
+static void test_flash(bool existing, bool primary)
+{
+	unsigned char image[528];
+	unsigned original = existing ? 0x3c3c3c3cu : 0xffffffffu;
+	const unsigned program = 0x12345678;
+	FILE* f;
+	unsigned saved = 0;
+
+	enter_case(primary ? "flash-primary" : existing ? "flash-existing" : "flash-missing");
+	strcpy(BiosPath, "bios.bin");
+	memset(image, 0x3c, sizeof(image));
+	if (existing)
+		write_file("bios.flash", image, sizeof(image));
+	persistence_allowed = primary;
+	audit_persistence(true);
+	DEV9init();
+	check(flash_read_first(0) == original, "DEV9 reads initial flash page");
+	flash_program(0, program);
+	check(flash_read_first(0) == program, "DEV9 reads guest-programmed flash page");
+	if (!primary)
+	{
+		FLASHwrite32(FLASH_R_CMD, SM_CMD_RESET, 4);
+		check(flash_read_first(0) == program, "guest flash reset retains programmed bytes");
+		check(!persistence_attempts, "guest flash reset makes no persistence attempt");
+		flash_program(1, program + 1);
+		check(flash_read_first(1) == program + 1, "flash is dirty again before teardown");
+	}
+	persistence_attempts = 0;
+	DEV9shutdown();
+	if (primary)
+	{
+		f = fopen("bios.flash", "rb");
+		check(f && fread(&saved, sizeof(saved), 1, f) == 1 && saved == program &&
+			persistence_attempts, "primary DEV9 teardown persists the programmed page");
+		if (f)
+			fclose(f);
+	}
+	else
+	{
+		check(!persistence_attempts, "transient DEV9 teardown makes no persistence attempt");
+		check(existing ? same_file("bios.flash", image, sizeof(image)) : !path_is_valid("bios.flash"),
+			"transient flash file is unchanged or absent");
+		persistence_allowed = true;
+		persistence_attempts = 0;
+		DEV9init();
+		check(!persistence_attempts && flash_read_first(0) == original && flash_read_first(1) == 0xffffffffu,
+			"later primary boot discards transient pages without flushing them");
+		DEV9shutdown();
+	}
+	audit_persistence(false);
+	persistence_allowed = true;
+	leave_case();
+}
+
 #ifdef __linux__
 static int open_fds(void)
 {
@@ -197,6 +426,12 @@ int main(void)
 	}
 #endif
 	leave_case();
+
+	EmuConfig.DEV9.EthEnable = true;
+	test_transient_eeprom(full);
+	test_flash(false, false);
+	test_flash(true, false);
+	test_flash(false, true);
 
 	if (failures)
 	{

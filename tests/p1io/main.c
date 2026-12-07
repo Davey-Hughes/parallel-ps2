@@ -20,6 +20,8 @@
 #include "FireWire/p1io.h"
 #include "FireWire/py1desc.h"
 #include "DEV9/ATA/HddImage.h"
+#include "Persistence.h"
+#include "../persistence_audit.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -27,6 +29,8 @@
 #include <string.h>
 
 static int s_bad;
+static bool persistence_allowed = true;
+bool emu_persistence_allowed(void) { return persistence_allowed; }
 
 static void check(int ok, const char* what)
 {
@@ -615,6 +619,15 @@ static void make_hdd(const char* path, u8** pattern)
 
 static p1io* s_board;
 
+static void board_attach(const py1_desc* d)
+{
+	s_board = p1io_create(d, input_source);
+	FWsetDevice(p1io_device(s_board));
+	FWopen();
+	FWreset();
+	drain_all();
+}
+
 static void board_open(int mode)
 {
 	py1_desc d;
@@ -623,11 +636,7 @@ static void board_open(int mode)
 	strcpy(d.bbsram, tmp_path("bbsram.bin"));
 	strcpy(d.bootrom, tmp_path("bootrom.bin"));
 	d.io_mode = mode;
-	s_board = p1io_create(&d, input_source);
-	FWsetDevice(p1io_device(s_board));
-	FWopen();
-	FWreset();
-	drain_all();
+	board_attach(&d);
 }
 
 static void board_close(void)
@@ -822,6 +831,98 @@ static void test_board_memories(void)
 		check(found, "the internal Dallas key: family 0x14");
 	}
 	board_close();
+}
+
+static int board_fixture(const char* path, size_t size, bool create)
+{
+	/* Zero bytes also supply a valid Dallas serial CRC. */
+	static const u8 zeros[0x10000];
+	FILE* f = fopen(path, create ? "wb" : "rb");
+	int ok;
+	if (!f)
+		return 0;
+	if (create)
+		ok = fwrite(zeros, 1, size, f) == size;
+	else
+	{
+		size_t i;
+		ok = 1;
+		for (i = 0; i < size && ok; i++)
+			ok = fgetc(f) == zeros[i];
+		ok = ok && fgetc(f) == EOF && !ferror(f);
+	}
+	return fclose(f) == 0 && ok;
+}
+
+static void transient_board_write(u32 op, u32 status, u32 subop, u32 offset, u32 expected)
+{
+	static const char bytes[] = "live board data";
+	u32 params[5] = {0};
+	u32 result = 0;
+	u32* write = params + (op == 0x120);
+	u32 count = op == 0x120 ? 5 : 4;
+	memcpy(iopMem->Main + 0x40000, bytes, sizeof(bytes));
+	memset(iopMem->Main + 0x41000, 0, sizeof(bytes));
+	params[0] = subop;
+	write[1] = offset;
+	write[2] = sizeof(bytes);
+	write[3] = 0x40000;
+	send_block(0xfffe, op, params, count);
+	check(drain_status(status, &result) && result == expected, "transient board write returns guest success");
+	params[0] = subop - 1;
+	write[3] = 0x41000;
+	send_block(0xfffe, op, params, count);
+	check(drain_status(status, &result) && result == expected &&
+		!memcmp(iopMem->Main + 0x41000, bytes, sizeof(bytes)), "transient board data reads back in RAM");
+}
+
+static void test_transient_board(bool existing)
+{
+	py1_desc d;
+	printf("the transient board's %s files\n", existing ? "existing" : "absent");
+	memset(&d, 0, sizeof(d));
+	strcpy(d.bootrom, tmp_path(existing ? "old-rom.bin" : "missing/rom.bin"));
+	strcpy(d.bbsram, tmp_path(existing ? "old-sram.bin" : "missing/sram.bin"));
+	strcpy(d.dongle[0], tmp_path(existing ? "old-key.bin" : "missing/key.bin"));
+	if (existing)
+	{
+		check(board_fixture(d.bootrom, 0x10000, true), "create a legacy-sized boot ROM");
+		check(board_fixture(d.bbsram, 0x2000, true), "create a BBSRAM image");
+		check(board_fixture(d.dongle[0], 40, true), "create a Dallas key");
+	}
+	persistence_allowed = false;
+	audit_persistence(true);
+	board_attach(&d);
+	check(!persistence_attempts, "boot ROM and BBSRAM startup make no persistence attempt");
+	/* If an immediate write is attempted, leave it dirty for the destroy test. */
+	persistence_reject_writes = true;
+	persistence_attempts = 0;
+	transient_board_write(0x140, 0x80000, 1, 0x100, 0);
+	check(!persistence_attempts, "BBSRAM write makes no persistence attempt");
+	persistence_attempts = 0;
+	transient_board_write(0x150, 0x90000, 1, 0x100, 0x41000000);
+	check(!persistence_attempts, "boot ROM write makes no persistence attempt");
+	persistence_attempts = 0;
+	transient_board_write(0x120, 0x10000, 2, 0, 0);
+	check(!persistence_attempts, "Dallas write makes no persistence attempt");
+	persistence_attempts = 0;
+	persistence_reject_writes = false;
+	board_close();
+	check(!persistence_attempts, "board destroy makes no persistence attempt");
+	if (existing)
+	{
+		check(board_fixture(d.bootrom, 0x10000, false), "legacy boot ROM stays byte-identical");
+		check(board_fixture(d.bbsram, 0x2000, false), "BBSRAM file stays byte-identical");
+		check(board_fixture(d.dongle[0], 40, false), "Dallas file stays byte-identical");
+	}
+	else
+	{
+		check(!path_is_directory(tmp_path("missing")), "board save directory stays absent");
+		check(!path_is_valid(d.bootrom) && !path_is_valid(d.bbsram) && !path_is_valid(d.dongle[0]),
+			"boot ROM, BBSRAM and Dallas files stay absent");
+	}
+	audit_persistence(false);
+	persistence_allowed = true;
 }
 
 static void test_board_panel(void)
@@ -1047,6 +1148,8 @@ int main(void)
 	make_hdd(tmp_path("hdd.img"), &hdd);
 	test_board_storage(hdd);
 	test_board_memories();
+	test_transient_board(false);
+	test_transient_board(true);
 	test_board_panel();
 	test_board_sound();
 	test_board_state();

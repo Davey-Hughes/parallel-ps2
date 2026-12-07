@@ -47,7 +47,7 @@ fi
 
 TRACE=${LRPS2_SAVEAPI_TRACE:-"$SCRATCH/syscalls.log"}
 test_status=0
-timeout 300 strace -f -y -s 128 -e trace=%file,write,pwrite64 -o "$TRACE" \
+timeout 300 strace -f -y -s 1024 -e trace=%file,write,pwrite64 -o "$TRACE" \
 	"$SCRATCH/saveapi" "$CORE" "$SCRATCH" || test_status=$?
 
 # Hybrid VFS resolves native paths without frontend callbacks. Count every
@@ -87,6 +87,32 @@ for mode in primary secondary read-only unknown legacy; do
 				print "FAIL " mode ": startup syscall audit"
 				exit 1
 			}
+		}
+	' "$TRACE" || audit_status=1
+done
+
+# Follow the firmware writers through normal boot and unload. Include
+# failed mutations and temporary paths, not just files left on disk.
+for mode in boot-primary-first boot-secondary boot-primary-again; do
+	case "$mode" in
+		boot-secondary) allow=0 ;;
+		*)              allow=1 ;;
+	esac
+	awk -v mode="$mode" -v root="$SCRATCH/$mode/pcsx2/bios/saveapi." -v allow="$allow" '
+		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN " mode "\\n\"") { begin = NR }
+		/ write\(1[<,]/ && index($0, "\"saveapi END " mode "\\n\"") { end = NR }
+		begin && !end && (($0 ~ / (write|pwrite64)\(/ && index($0, "<" root)) ||
+		    $0 ~ / (creat|rename|renameat|renameat2|unlink|unlinkat|truncate)\(/ ||
+		    ($0 ~ / (open|openat)\(/ && $0 ~ /O_(CREAT|TRUNC|WRONLY|RDWR)/)) {
+			if (index($0, root "mec")) mec++
+			if (index($0, root "nvm")) nvm++
+			if (index($0, root "flash")) flash++
+		}
+		END {
+			printf "audit %s firmware: MEC %u, NVRAM %u, flash %u mutation attempts\n",
+				mode, mec, nvm, flash
+			if (!begin || !end || (allow ? !mec || !nvm : mec || nvm || flash))
+				exit 1
 		}
 	' "$TRACE" || audit_status=1
 done
