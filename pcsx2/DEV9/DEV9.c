@@ -125,7 +125,8 @@ static void eeprom_map(void)
 	}
 	dev9.eeprom = eeprom_primary;
 #ifdef _WIN32
-	hEeprom = CreateFileW(L"eeprom.dat", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, NULL);
+	hEeprom = CreateFileW(L"eeprom.dat", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+		NULL, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, NULL);
 	if (hEeprom == INVALID_HANDLE_VALUE)
 		return;
 	if (GetFileSize(hEeprom, NULL) >= EEPROM_BYTES)

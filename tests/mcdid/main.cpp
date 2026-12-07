@@ -6,6 +6,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <string>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <libretro.h>
 #include "Config.h"
 #include "MemoryCardFile.h"
@@ -68,6 +72,32 @@ static bool matches(const std::string& path, const u8* bytes, size_t size)
 }
 
 static bool short_read_seen;
+
+#ifndef _WIN32
+static void test_fifo_card(const char* scratch)
+{
+	const std::string path = std::string(scratch) + "/fifo.ps2";
+	if (mkfifo(path.c_str(), 0600) != 0)
+	{
+		check(false, "create memory card FIFO");
+		return;
+	}
+
+	emu_config_init(&EmuConfig);
+	strcpy(EmuFolders.MemoryCards, scratch);
+	strcpy(EmuConfig.Mcd[0].Filename, "fifo.ps2");
+	EmuConfig.Mcd[0].Enabled = true;
+	EmuConfig.Mcd[1].Enabled = false;
+	emu_set_persistence_allowed(false);
+	alarm(5);
+	FileMcd_EmuOpen();
+	alarm(0);
+	check(!FileMcd_IsPresent(0, 0) && !FileMcd_GetOpenPath(0, NULL),
+		"FIFO is rejected without opening or mounting a card");
+	FileMcd_EmuClose();
+	unlink(path.c_str());
+}
+#endif
 
 static int64_t RETRO_CALLCONV card_read(struct retro_vfs_file_handle* handle, void* data, uint64_t len)
 {
@@ -281,6 +311,9 @@ int main(int argc, char** argv)
 	test_transient_card(dir, "primary", true);
 	test_arcade_card((std::string(dir) + "/arcade-transient").c_str(), id, false);
 	test_arcade_card((std::string(dir) + "/arcade-legacy").c_str(), id, true);
+#ifndef _WIN32
+	test_fifo_card(dir);
+#endif
 	printf(failures ? "mcdid: %d failure(s)\n" : "mcdid: ok\n", failures);
 	return failures != 0;
 }

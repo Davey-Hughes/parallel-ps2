@@ -306,9 +306,13 @@ static bool read_transient_card(RFILE* fp, mcd_card* c, bool noecc)
 static void open_transient_card(uint slot, const char* fname)
 {
 	mcd_card* c = &s_cards[slot];
+	const int flags = path_stat(fname);
 	RFILE* fp;
 
-	if (!path_is_directory(fname))
+	/* A FIFO reports zero bytes and could block at open. A VFS that
+	 * cannot stat a path can still supply a readable card. */
+	if (!(flags & (RETRO_VFS_STAT_IS_DIRECTORY | RETRO_VFS_STAT_IS_CHARACTER_SPECIAL)) &&
+		(!(flags & RETRO_VFS_STAT_IS_VALID) || path_get_size(fname) != 0))
 	{
 		fp = filestream_open(fname, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
 		if (fp)

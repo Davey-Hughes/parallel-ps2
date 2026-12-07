@@ -75,6 +75,17 @@ for phase in failed-secondary boot-primary-first boot-secondary boot-primary-aga
 			;;
 		*)
 			audit "$phase" lifecycle-protected "$root/$phase/cwd" "$work/lifecycle.log" "$work/lifecycle.trace" || status=1
+			case "$phase" in
+				boot-*)
+					awk -v phase="$phase" -v path="$root/$phase/pcsx2/bios/saveapi.nvm" '
+						/ openat\(/ && index($0, "\"" path "\"") && /O_RDONLY/ { reads++ }
+						END {
+							printf "audit %s: NVRAM read opens %u (expected 1 across boot and reset)\n", phase, reads
+							exit reads != 1
+						}
+					' "$work/lifecycle.trace" || status=1
+					;;
+			esac
 			;;
 	esac
 done

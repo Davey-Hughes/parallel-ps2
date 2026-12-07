@@ -54,6 +54,7 @@ BIOS
 #include "GSmmio.h"
 #include "DEV9/DEV9mmio.h"
 #include "CDVD/CDVDnvram.h"
+#include "Persistence.h"
 #include "ps2/BiosTools.h"
 #include "SPU2/spu2.h"
 #include "NearPlace.h"
@@ -563,6 +564,7 @@ void memBindConditionalHandlers(bool intc_stat_hack, bool thread_vu1)
 /* Resets memory mappings, unmaps TLBs, reloads the BIOS ROMs, etc. */
 static void ee_memory_reset(void)
 {
+	const bool initializing = vm_get_state() == VM_STATE_INITIALIZING;
 	u32 page;
 	bool bios_loaded;
 
@@ -657,9 +659,10 @@ static void ee_memory_reset(void)
 	if (!bios_loaded)
 		log_cb(RETRO_LOG_ERROR, "Failed to load BIOS\n");
 
-	if (vm_get_state() == VM_STATE_INITIALIZING)
+	if (initializing)
 		DEV9loadFlash(bios_loaded ? BiosPath : NULL);
 
-	/* After the BIOS load: it depends on the BIOS version. */
-	cdvdLoadNVRAM();
+	/* The BIOS selects the layout; protected writes live until unload. */
+	if (initializing || emu_persistence_allowed())
+		cdvdLoadNVRAM();
 }

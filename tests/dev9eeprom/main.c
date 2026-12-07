@@ -230,13 +230,46 @@ static void test_transient_eeprom(const unsigned char* full)
 		"a later boot reloads EEPROM from disk");
 #ifdef _WIN32
 	{
-		HANDLE reader = CreateFileW(L"eeprom.dat", GENERIC_READ, FILE_SHARE_READ,
-			NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-		check(reader != INVALID_HANDLE_VALUE &&
-			boot_word0() == (unsigned)(full[0] | (full[1] << 8)),
-			"existing read-only sharing permits transient EEPROM load");
-		if (reader != INVALID_HANDLE_VALUE)
-			CloseHandle(reader);
+		HANDLE primary_file, primary_mapping, writer;
+		u16* primary_view;
+		const unsigned prior_requests = writable_eeprom_requests;
+		unsigned before;
+
+		persistence_allowed = true;
+		DEV9init();
+		primary_file = hEeprom;
+		primary_mapping = mapping;
+		primary_view = dev9.eeprom;
+		check(primary_file != INVALID_HANDLE_VALUE && primary_mapping &&
+			!memcmp(primary_view, full, 64), "primary maps all 64 source bytes");
+		writer = CreateFileW(L"eeprom.dat", GENERIC_READ | GENERIC_WRITE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		check(writer == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION,
+			"mapped primary denies a competing writer");
+		if (writer != INVALID_HANDLE_VALUE)
+			CloseHandle(writer);
+
+		/* Keep the real primary handles and view alive across a separate
+		 * DEV9 boot; the fixture only has one DEV9 global state. */
+		hEeprom = INVALID_HANDLE_VALUE;
+		mapping = NULL;
+		DEV9shutdown();
+		persistence_allowed = false;
+		before = writable_eeprom_requests;
+		DEV9init();
+		check(!memcmp(dev9.eeprom, full, 64), "protected boot reads all 64 bytes beside mapped primary");
+		mutate_eeprom();
+		DEV9shutdown();
+		check(writable_eeprom_requests == before, "overlap makes no protected writable request");
+		if (primary_mapping)
+		{
+			check(!memcmp(primary_view, full, 64), "protected write leaves the primary view unchanged");
+			UnmapViewOfFile(primary_view);
+			CloseHandle(primary_mapping);
+			CloseHandle(primary_file);
+		}
+		check(same_file("eeprom.dat", full, 64), "protected overlap leaves EEPROM on disk unchanged");
+		writable_eeprom_requests = prior_requests;
 	}
 #endif
 	leave_case();
