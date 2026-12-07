@@ -260,6 +260,17 @@ static int dev9_ata_open(const char* hddPath)
 	return 0;
 }
 
+static void dev9_ata_close(void)
+{
+	ata_close(dev9.ata);
+	if (dev9.ata->readOnly)
+	{
+		dev9.fifo_bytes_write = 0;
+		dev9.fifo_bytes_read = 0;
+		dev9_irq_cause_clear(SPD_INTR_ATA_FIFO_DATA | SPD_INTR_ATA_FIFO_EMPTY | SPD_INTR_ATA_FIFO_FULL);
+	}
+}
+
 s32 DEV9open(void)
 {
 	const char* hddPath;
@@ -285,7 +296,7 @@ void DEV9close(void)
 {
 	log_cb(RETRO_LOG_DEBUG, "DEV9: DEV9close\n");
 
-	ata_close(dev9.ata);
+	dev9_ata_close();
 	TermNet();
 	isRunning = false;
 }
@@ -1172,7 +1183,7 @@ void DEV9CheckChanges(const Pcsx2Config* old_config)
 				strcmp(EmuConfig.DEV9.HddIdFile, old_config->DEV9.HddIdFile) != 0 ||
 				EmuConfig.DEV9.HddSizeSectors != old_config->DEV9.HddSizeSectors)
 			{
-				ata_close(dev9.ata);
+				dev9_ata_close();
 				if (dev9_ata_open(hddPath) != 0)
 					EmuConfig.DEV9.HddEnable = false;
 			}
@@ -1181,5 +1192,5 @@ void DEV9CheckChanges(const Pcsx2Config* old_config)
 			EmuConfig.DEV9.HddEnable = false;
 	}
 	else if (old_config->DEV9.HddEnable)
-		ata_close(dev9.ata);
+		dev9_ata_close();
 }

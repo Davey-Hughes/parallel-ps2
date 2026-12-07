@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <libretro.h>
+#include <rthreads/rthreads.h>
 #ifdef _WIN32
 #include <direct.h>
 #include <windows.h>
@@ -95,27 +96,6 @@ static void RETRO_CALLCONV quiet(enum retro_log_level level, const char* fmt, ..
 retro_log_printf_t log_cb = quiet;
 void dev9Irq(int cycles) { (void)cycles; }
 
-static ata_state_t* the_ata;
-ata_state_t* ata_new(void) { the_ata = (ata_state_t*)calloc(1, sizeof(*the_ata)); return the_ata; }
-void ata_free(ata_state_t* ata) { free(ata); }
-int ata_open(ata_state_t* ata, const char* hddPath, uint64_t size_sectors, bool read_only)
-{
-	(void)ata; (void)hddPath; (void)size_sectors; (void)read_only;
-	return -1;
-}
-void ata_close(ata_state_t* ata) { (void)ata; }
-bool ata_load_hdd_id(ata_state_t* ata, const char* path) { (void)ata; (void)path; return false; }
-void ata_hard_reset(ata_state_t* ata) { (void)ata; }
-uint16_t ata_read16(ata_state_t* ata, uint32_t addr) { (void)ata; (void)addr; return 0; }
-void ata_write16(ata_state_t* ata, uint32_t addr, uint16_t value) { (void)ata; (void)addr; (void)value; }
-void ata_async(ata_state_t* ata, uint32_t cycles) { (void)ata; (void)cycles; }
-void ata_read_dma8_mem(ata_state_t* ata, uint8_t* pMem, int size) { (void)ata; (void)pMem; (void)size; }
-void ata_read_pump(ata_state_t* ata) { (void)ata; }
-int ata_read_ready(ata_state_t* ata) { (void)ata; return 0; }
-void ata_write_pump(ata_state_t* ata) { (void)ata; }
-int ata_write_landed(ata_state_t* ata) { (void)ata; return 0; }
-void ata_write_dma8_mem(ata_state_t* ata, uint8_t* pMem, int size) { (void)ata; (void)pMem; (void)size; }
-
 void tx_put(const void* head, int head_len, const void* tail, int tail_len) { (void)head; (void)head_len; (void)tail; (void)tail_len; }
 void ad_reset(void) { }
 bool net_rx_deliver(void) { return false; }
@@ -196,11 +176,17 @@ static int same_file(const char* path, const unsigned char* bytes, size_t size)
 {
 	unsigned char buf[528];
 	FILE* f = fopen(path, "rb");
-	int same;
+	int same = 1;
 	if (!f)
 		return 0;
-	same = fread(buf, 1, size, f) == size && !memcmp(buf, bytes, size) &&
-		fgetc(f) == EOF && !ferror(f);
+	while (same && size)
+	{
+		const size_t n = size < sizeof(buf) ? size : sizeof(buf);
+		same = fread(buf, 1, n, f) == n && !memcmp(buf, bytes, n);
+		bytes += n;
+		size -= n;
+	}
+	same = same && fgetc(f) == EOF && !ferror(f);
 	fclose(f);
 	return same;
 }
@@ -406,6 +392,96 @@ static void test_flash_failed_bios(void)
 	leave_case();
 }
 
+static unsigned fifo_sectors(void)
+{
+	return DEV9read16(SPD_R_DBUF_STAT) & SPD_DBUF_AVAIL_MASK;
+}
+
+static int fill_hdd_fifo(unsigned sectors)
+{
+	unsigned i;
+	DEV9write16(ATA_DEV9_HDD_BASE + ATA_R_SELECT, 0x40);
+	DEV9write16(ATA_DEV9_HDD_BASE + ATA_R_SECTOR, 0);
+	DEV9write16(ATA_DEV9_HDD_BASE + ATA_R_LCYL, 0);
+	DEV9write16(ATA_DEV9_HDD_BASE + ATA_R_HCYL, 0);
+	DEV9write16(ATA_DEV9_HDD_BASE + ATA_R_NSECTOR, sectors);
+	DEV9write16(ATA_DEV9_HDD_BASE + ATA_R_CMD, 0xc8);
+	for (i = 0; i < 100000; i++)
+	{
+		DEV9async(0);
+		if (fifo_sectors() == sectors)
+			return 1;
+		sthread_yield();
+	}
+	return 0;
+}
+
+static void test_hdd_fifo(bool disable_first)
+{
+	static Pcsx2Config old_config;
+	static unsigned char old_disk[(SPD_DBUF_AVAIL_MAX + 1) * 512];
+	unsigned char new_disk[2 * 512];
+	u32 dma[512 / sizeof(u32)];
+	const u16 fifo_irqs = SPD_INTR_ATA_FIFO_DATA | SPD_INTR_ATA_FIFO_EMPTY | SPD_INTR_ATA_FIFO_FULL;
+
+	printf("a read-only HDD %s with unread SPEED DMA data\n", disable_first ? "disabled and reenabled" : "replaced");
+	enter_case(disable_first ? "hdd-reenable" : "hdd-replace");
+	memset(old_disk, 0x33, sizeof(old_disk));
+	memset(new_disk, 0x8c, sizeof(new_disk));
+	write_file("old.raw", old_disk, sizeof(old_disk));
+	write_file("new.raw", new_disk, sizeof(new_disk));
+	strcpy(EmuFolders.Settings, ".");
+	strcpy(EmuConfig.DEV9.HddFile, "old.raw");
+	EmuConfig.DEV9.HddSizeSectors = SPD_DBUF_AVAIL_MAX + 1;
+	EmuConfig.DEV9.HddEnable = true;
+	persistence_allowed = false;
+	audit_persistence(true);
+	DEV9init();
+	DEV9open();
+	check(EmuConfig.DEV9.HddEnable, "old read-only image mounted");
+	DEV9write16(ATA_DEV9_HDD_BASE + ATA_R_FEATURE, 3);
+	DEV9write16(ATA_DEV9_HDD_BASE + ATA_R_NSECTOR, 0x45);
+	DEV9write16(ATA_DEV9_HDD_BASE + ATA_R_CMD, 0xef);
+	DEV9write16(SPD_R_XFR_CTRL, SPD_XFR_DMAEN);
+	DEV9write16(SPD_R_IF_CTRL, SPD_IF_HDD_RESET | SPD_IF_ATA_DMAEN | SPD_IF_READ);
+	check(fill_hdd_fifo(SPD_DBUF_AVAIL_MAX), "guest DMA command fills the SPEED FIFO from the old image");
+	memset(dma, 0, sizeof(dma));
+	DEV9readDMA8Mem(dma, 2 * sizeof(dma));
+	check(!memcmp(dma, old_disk, sizeof(dma)) && fifo_sectors() == SPD_DBUF_AVAIL_MAX - 1 &&
+		(DEV9read16(SPD_R_INTR_STAT) & SPD_INTR_ATA_FIFO_DATA),
+		"one old sector consumed, old data and its FIFO request still pending");
+	_DEV9irq(SMAP_INTR_RXEND | SPD_INTR_ATA_FIFO_EMPTY | SPD_INTR_ATA_FIFO_FULL, 1);
+
+	old_config = EmuConfig;
+	strcpy(EmuConfig.DEV9.HddFile, "new.raw");
+	if (disable_first)
+	{
+		EmuConfig.DEV9.HddEnable = false;
+		DEV9CheckChanges(&old_config);
+		old_config = EmuConfig;
+		EmuConfig.DEV9.HddEnable = true;
+	}
+	DEV9CheckChanges(&old_config);
+	check(EmuConfig.DEV9.HddEnable, "replacement read-only image mounted");
+	check((DEV9read16(SPD_R_INTR_STAT) & (fifo_irqs | SMAP_INTR_RXEND)) == SMAP_INTR_RXEND,
+		"reopen clears old ATA FIFO causes and preserves the SMAP interrupt");
+	check(fifo_sectors() == 0, "reopened disk starts with an empty SPEED FIFO");
+	check(fill_hdd_fifo(1), "next DMA read exposes exactly one new sector");
+	memset(dma, 0, sizeof(dma));
+	DEV9readDMA8Mem(dma, 2 * sizeof(dma));
+	check(!memcmp(dma, new_disk, sizeof(dma)) && fifo_sectors() == 0,
+		"next DMA transfers the replacement sector and leaves no stale count");
+	DEV9close();
+	DEV9shutdown();
+	check(!persistence_attempts && persistence_read_opens == 2 &&
+		same_file("old.raw", old_disk, sizeof(old_disk)) && same_file("new.raw", new_disk, sizeof(new_disk)),
+		"both image files are byte-identical with no mutation attempts");
+	audit_persistence(false);
+	persistence_allowed = true;
+	EmuConfig.DEV9.HddEnable = false;
+	leave_case();
+}
+
 #ifdef __linux__
 static int open_fds(void)
 {
@@ -483,6 +559,8 @@ int main(void)
 	test_flash(true, false);
 	test_flash(false, true);
 	test_flash_failed_bios();
+	test_hdd_fifo(false);
+	test_hdd_fifo(true);
 
 	if (failures)
 	{

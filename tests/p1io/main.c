@@ -815,8 +815,27 @@ static void test_protected_storage(int cf)
 		board_attach(&d);
 		memset(iopMem->Main + 0x10000, 0xce, 1024);
 		cmd[0] = 2;
-		send_block(0xfffe, op, cmd, 4);
-		check(!drain_status(status, &st), "guest write does not report success");
+		COUNT_BEGIN();
+		if (i == 0)
+		{
+			send_block(0xfffe, op, cmd, 4);
+			check(FWread32(ACK_STAT) >> 28 == 1, "protected unbuffered write completes FireWire transport");
+		}
+		else
+		{
+			unsigned j;
+			FWwrite32(INTR0, 1u << 9);
+			FWwrite32(PHT0 + 0x08, 0xfffe);
+			FWwrite32(PHT0 + 0x0c, op);
+			FWwrite32(PHT0 + 0x10, sizeof(cmd));
+			FWwrite32(PHT0, 1u << 16);
+			for (j = 0; j < sizeof(cmd) / sizeof(cmd[0]); j++)
+				FWwrite32(DBUF_TX0, cmd[j]);
+			check(FWread32(INTR0) & (1u << 9), "protected PHT write completes FireWire transport");
+		}
+		COUNT_CHECK("rejecting a protected write needs no transfer buffer");
+		check(drain_status(status, &st) && st == bswap(0xffffffe2u),
+			"guest write replies with IOP -EROFS on the storage status offset");
 		cmd[0] = 0;
 		send_block(0xfffe, op, cmd, 4);
 		check(!memcmp(iopMem->Main + 0x10000, want, 1024), "guest read returns existing sectors after rejected write");

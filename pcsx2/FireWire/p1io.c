@@ -9,6 +9,7 @@
 #include <file/file_path.h>
 #include <streams/file_stream.h>
 
+#include "IopBios.h"
 #include "Persistence.h"
 #include "fatimg.h"
 #include "DEV9/ATA/HddImage.h"
@@ -1048,7 +1049,12 @@ static int write_sectors(storage* s, u32 sector, u32 count, u32 source, u32 stat
 		return 1;
 	}
 	if (s->read_only)
-		return 0;
+	{
+		queue_status(status_offset, bswap32((u32)-IOP_EROFS));
+		/* PHT completion does not publish queued replies. */
+		fw_host_flush();
+		return 1;
+	}
 	if (bytes > 16u * 1024 * 1024 || !(data = (u8*)malloc((size_t)bytes)))
 		return 0;
 	ok = fw_host_iop_read(source, data, (u32)bytes) && storage_rw(s, (u64)sector * SECTOR_SIZE, data, (u32)bytes, 1);
