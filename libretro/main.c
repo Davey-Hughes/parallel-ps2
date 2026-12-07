@@ -1737,6 +1737,12 @@ static void check_variables(bool first_run)
 	update_option_visibility();
 	update_patch_visibility();
 
+	if (!emu_persistence_allowed() && !s_option_config.GS.DisableShaderCache)
+	{
+		s_option_config.GS.DisableShaderCache = true;
+		updated = true;
+	}
+
 	if (!first_run && updated)
 	{
 		cpu_thread_pause();

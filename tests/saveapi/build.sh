@@ -2,6 +2,7 @@
 # Run the Save API fixture against a built core. LRPS2_SAVEAPI_INCLUDE
 # points to the trial header's directory; the synced header has no API.
 # LRPS2_SAVEAPI_TRACE can retain the Linux syscall audit after the run.
+# LRPS2_SAVEAPI_RENDERER_CACHE=1 also exercises the Vulkan renderer caches.
 set -eu
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$DIR/../.." && pwd)
@@ -211,4 +212,7 @@ for mode in hdd-missing-primary hdd-missing-secondary hdd-existing-secondary hdd
 	' "$TRACE" || audit_status=1
 done
 
-[ "$test_status" -eq 0 ] && [ "$audit_status" -eq 0 ]
+[ "$test_status" -eq 0 ] && [ "$audit_status" -eq 0 ] || exit 1
+if [ "${LRPS2_SAVEAPI_RENDERER_CACHE:-}" = 1 ]; then
+	sh "$DIR/cache.sh"
+fi

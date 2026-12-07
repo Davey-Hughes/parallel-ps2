@@ -42,6 +42,7 @@ using namespace R3000A;
 #define IOMAN_RESET() R3000A::ioman::reset()
 #else
 #include "DEV9/DEV9irq.h"
+#include "../persistence_audit.h"
 #define IOMAN_RESET() irxIomanReset()
 #endif
 
@@ -677,6 +678,93 @@ static int fixes(void)
 #endif
 }
 
+#ifndef IOPCORE_CXX_TREE
+static int deny_host_call(const char* what, const char* mod, u16 index,
+	u32 a0, u32 a1, u32 a2)
+{
+	const int handled = call(what, mod, index, a0, a1, a2, SHOW_ALL);
+	const int result = (s32)psxRegs.GPR.n.v0;
+	if (handled == 1 && result == -IOP_EACCES && psxRegs.pc == 0x1234)
+		return 0;
+	printf("FAIL: %s %s: handled %d, result %d, pc %x\n",
+		mod, what, handled, result, psxRegs.pc);
+	return 1;
+}
+
+static int read_only_host(void)
+{
+	static const char* modules[] = { "ioman", "iomanx" };
+	static const struct { u32 flags; const char* path; } opens[] = {
+		{ IOP_O_WRONLY, "host:guard.bin" },
+		{ IOP_O_RDWR, "host:guard.bin" },
+		{ IOP_O_WRONLY | IOP_O_APPEND, "host:guard.bin" },
+		{ IOP_O_RDWR | IOP_O_TRUNC, "host:guard.bin" },
+		{ IOP_O_WRONLY | IOP_O_CREAT, "host:new.bin" },
+		{ IOP_O_RDONLY | IOP_O_CREAT, "host:new.bin" },
+		{ IOP_O_RDONLY | IOP_O_TRUNC, "host:guard.bin" },
+	};
+	const u32 path = 0x9000, buf = 0x2000;
+	unsigned i, j;
+	int failures = 0;
+	u32 fd;
+
+	guest_string(path, "host:empty");
+	call("primary mkdir", "iomanx", 11, path, 0, 0, SHOW_ALL);
+	if (psxRegs.GPR.n.v0 != 0)
+		return 1;
+	guest_string(path, "host:guard.bin");
+	call("primary create", "ioman", 4, path, IOP_O_RDWR | IOP_O_CREAT, 0, SHOW_ALL);
+	fd = psxRegs.GPR.n.v0;
+	guest_string(buf, "original");
+	call("primary write", "ioman", 7, fd, buf, 8, SHOW_ALL);
+	if ((s32)fd < 0x100 || psxRegs.GPR.n.v0 != 8)
+		return 1;
+	call("rewind", "ioman", 8, fd, 0, IOP_SEEK_SET, SHOW_ALL);
+	audit_persistence(true);
+	emu_set_persistence_allowed(false);
+
+	for (i = 0; i < sizeof(modules) / sizeof(modules[0]); i++)
+		failures += deny_host_call("write to pre-opened fd", modules[i], 7, fd, buf + 1, 3);
+	call("close pre-opened fd", "ioman", 5, fd, 0, 0, SHOW_ALL);
+	call("reader open", "iomanx", 4, path, IOP_O_RDONLY, 0, SHOW_ALL);
+	fd = psxRegs.GPR.n.v0;
+	memset(s_mem + buf, 0, 9);
+	call("reader read", "ioman", 6, fd, buf, 9, SHOW_ALL);
+	if ((s32)fd < 0x100 || psxRegs.GPR.n.v0 != 8 || memcmp(s_mem + buf, "original", 8))
+	{
+		puts("FAIL: reader did not read the unchanged file");
+		failures++;
+	}
+	call("reader close", "ioman", 5, fd, 0, 0, SHOW_ALL);
+	call("write to stdout", "ioman", 7, 1, buf, 8, SHOW_ALL);
+	if (psxRegs.GPR.n.v0 != 8)
+		failures++;
+
+	for (i = 0; i < sizeof(modules) / sizeof(modules[0]); i++)
+	{
+		const char* mod = modules[i];
+		for (j = 0; j < sizeof(opens) / sizeof(opens[0]); j++)
+		{
+			guest_string(path, opens[j].path);
+			failures += deny_host_call("mutating open", mod, 4, path, opens[j].flags, 0);
+		}
+		IOMAN_RESET();
+		guest_string(path, "host:guard.bin");
+		failures += deny_host_call("remove", mod, 10, path, 0, 0);
+		guest_string(path, "host:newdir");
+		failures += deny_host_call("mkdir", mod, 11, path, 0, 0);
+		guest_string(path, "host:empty");
+		failures += deny_host_call("rmdir", mod, 12, path, 0, 0);
+	}
+	printf("%s: guest host: reader attempted %u VFS mutations\n",
+		failures || persistence_attempts ? "FAIL" : "ok  ", persistence_attempts);
+	failures += persistence_attempts != 0;
+	audit_persistence(false);
+	emu_set_persistence_allowed(true);
+	return failures;
+}
+#endif
+
 int main(int argc, char** argv)
 {
 	unsigned i;
@@ -701,8 +789,12 @@ int main(int argc, char** argv)
 	fclose(s_out);
 	/* what the C alone checks stays out of the transcript */
 	s_out = tmpfile();
+	if (!s_out)
+		return 2;
 	failures = fixes();
-	if (s_out)
-		fclose(s_out);
+#ifndef IOPCORE_CXX_TREE
+	failures += read_only_host();
+#endif
+	fclose(s_out);
 	return failures != 0;
 }

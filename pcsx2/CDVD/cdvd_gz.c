@@ -28,6 +28,7 @@
 
 #include "cdvd_reader.h"
 #include "zlib_indexed.h"
+#include "Persistence.h"
 
 #define GZIP_ID "PCSX2.index.gzip.v1|"
 #define GZIP_ID_LEN (sizeof(GZIP_ID) - 1) /* sizeof includes the \0 terminator */
@@ -196,7 +197,7 @@ static bool load_or_create_index(cdvd_gz_t* g)
 		return found;
 	}
 
-	log_cb(RETRO_LOG_WARN, "This may take a while (but only once). Scanning compressed file to generate a quick access index...\n");
+	log_cb(RETRO_LOG_WARN, "This may take a while. Scanning compressed file to generate a quick access index...\n");
 	prev   = filestream_tell(g->src);
 	points = build_index(g->src, GZFILE_SPAN_DEFAULT, &built);
 	filestream_seek(g->src, prev, RETRO_VFS_SEEK_POSITION_START);
@@ -210,7 +211,8 @@ static bool load_or_create_index(cdvd_gz_t* g)
 		return false;
 	}
 	g->index = built;
-	write_index(g->index, indexfile);
+	if (emu_persistence_allowed())
+		write_index(g->index, indexfile);
 	free(indexfile);
 	return true;
 }

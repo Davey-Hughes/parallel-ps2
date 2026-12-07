@@ -240,7 +240,8 @@ GSRendererPGS::~GSRendererPGS()
 	{
 		/* Nothing builds into the cache or records while it is read. */
 		iface.stop_compilation_tasks();
-		save_pipelines();
+		if (emu_persistence_allowed())
+			save_pipelines();
 	}
 	free(pipeline_blob);
 	free(pipeline_list);
@@ -330,6 +331,12 @@ void GSRendererPGS::load_pipelines()
 	char path[PCSX2_PATH_MAX];
 	void *data  = nullptr;
 	int64_t len = 0;
+
+	if (!emu_persistence_allowed())
+	{
+		dev.init_pipeline_cache(nullptr, 0);
+		return;
+	}
 
 	if (pgs_pipeline_path(path, sizeof(path), "pgs_pipeline_cache.bin")
 	    && filestream_read_file(path, &data, &len) && len > 0)

@@ -1344,6 +1344,23 @@ static bool vn_environment(unsigned cmd, void* data)
 	struct retro_variable* var;
 	switch (cmd)
 	{
+#ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
+		case RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE:
+		{
+			const char* instance = getenv("VN_SAVE_INSTANCE");
+			struct retro_save_frontend_interface* save = (struct retro_save_frontend_interface*)data;
+			if (!instance)
+				return false;
+			if (!strcmp(instance, "primary"))
+				save->instance = RETRO_SAVE_INSTANCE_PRIMARY;
+			else if (!strcmp(instance, "secondary"))
+				save->instance = RETRO_SAVE_INSTANCE_SECONDARY;
+			else
+				return false;
+			printf("  Save API instance: %s\n", instance);
+			return true;
+		}
+#endif
 		/* VN_RUNAHEAD: the states taken and loaded around each retro_run
 		 * stay in this instance, as RetroArch's single-instance runahead
 		 * says. */
@@ -1402,6 +1419,8 @@ static bool vn_environment(unsigned cmd, void* data)
 			return true;
 		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
 			*(bool*)data = vn_options_at_run() && s_run == vn_options_at_run();
+			if (*(bool*)data && getenv("VN_SAVE_INSTANCE"))
+				printf("  options refreshed at run %u\n", s_run);
 			return true;
 		default:
 			return false;
