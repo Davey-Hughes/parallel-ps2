@@ -41,7 +41,8 @@ typedef struct mcd_card
 {
 	RFILE* file;
 	s64 file_size;
-	char* filename; /* NULL when closed */
+	int64_t source_size;
+	char* filename; /* Original disk path, including transient mounts. */
 	u8* data;
 	size_t size;
 	u64 chksum;
@@ -211,11 +212,18 @@ static char* dup_string(const char* s)
 static void open_card(uint slot, char* fname, char* staged)
 {
 	mcd_card* c = &s_cards[slot];
+	const bool noecc = string_ends_with(fname, ".bin");
+	int64_t source_size = path_get_size(fname);
 
-	if (path_get_size(fname) <= 0 && !create_card(fname, 8))
-		log_cb(RETRO_LOG_ERROR, "Could not create a memory card: \n\n%s\n\n\n", fname);
+	if (source_size <= 0)
+	{
+		if (create_card(fname, 8))
+			source_size = 8 * MC2_MBSIZE;
+		else
+			log_cb(RETRO_LOG_ERROR, "Could not create a memory card: \n\n%s\n\n\n", fname);
+	}
 
-	if (string_ends_with(fname, ".bin"))
+	if (noecc)
 	{
 		/* An ECC-less image works on a raw copy beside it, converted back
 		 * at close. */
@@ -242,6 +250,7 @@ static void open_card(uint slot, char* fname, char* staged)
 
 	load_card_id(slot, fname);
 	c->file_size = filestream_get_size(c->file);
+	c->source_size = noecc ? source_size : c->file_size;
 	c->filename = dup_string(fname);
 	c->ispsx = c->file_size == PSX_CARD_SIZE;
 
@@ -279,6 +288,7 @@ static bool read_transient_card(RFILE* fp, mcd_card* c, bool noecc)
 	if (!c->data)
 		return false;
 	c->file_size = (int64_t)raw_size;
+	c->source_size = source_size;
 	c->size = (size_t)raw_size;
 	c->ispsx = c->file_size == PSX_CARD_SIZE;
 	if (!noecc)
@@ -307,6 +317,7 @@ static void open_transient_card(uint slot, const char* fname)
 			filestream_close(fp);
 			if (ok)
 			{
+				c->filename = dup_string(fname);
 				load_card_id(slot, fname);
 				return;
 			}
@@ -373,18 +384,18 @@ static void close_cards(void)
 			if (!c->ispsx && filestream_seek(c->file, s_chkaddr, RETRO_VFS_SEEK_POSITION_START) == 0)
 				filestream_write(c->file, &c->chksum, sizeof(c->chksum));
 			filestream_close(c->file);
-		}
 
-		if (c->filename && string_ends_with(c->filename, ".bin"))
-		{
-			char* raw = (char*)malloc(strlen(c->filename) + 2);
-			if (raw)
+			if (c->filename && string_ends_with(c->filename, ".bin"))
 			{
-				strcpy(raw, c->filename);
-				strcat(raw, "x");
-				if (memcard_raw_to_noecc(raw, c->filename))
-					filestream_delete(raw);
-				free(raw);
+				char* raw = (char*)malloc(strlen(c->filename) + 2);
+				if (raw)
+				{
+					strcpy(raw, c->filename);
+					strcat(raw, "x");
+					if (memcard_raw_to_noecc(raw, c->filename))
+						filestream_delete(raw);
+					free(raw);
+				}
 			}
 		}
 
@@ -419,10 +430,10 @@ static mcd_card* card(uint port, uint slot)
 const char* FileMcd_GetOpenPath(unsigned slot, int64_t* size)
 {
 	const mcd_card* c = slot < MCD_SLOTS ? &s_cards[slot] : NULL;
-	if (!c || !c->file || !c->filename)
+	if (!c || !c->filename)
 		return NULL;
 	if (size)
-		*size = string_ends_with(c->filename, ".bin") ? path_get_size(c->filename) : c->file_size;
+		*size = c->source_size;
 	return c->filename;
 }
 

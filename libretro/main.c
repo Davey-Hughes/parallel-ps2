@@ -3114,7 +3114,7 @@ bool retro_load_game(const struct retro_game_info* game)
 	}
 
 #if defined(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE) && defined(RETRO_ENVIRONMENT_SET_SAVE_INTERFACE)
-	if (have_save_frontend && emu_persistence_allowed())
+	if (have_save_frontend)
 		save_cards_register(&save_frontend, system_base);
 #endif
 	return true;

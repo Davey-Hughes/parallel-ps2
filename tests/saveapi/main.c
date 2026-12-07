@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -86,6 +87,10 @@ enum sa_cards_case
 static enum sa_cards_case s_card_case;
 static char s_accepted_path[1100];
 static bool s_multitap_queried;
+/* Opt-in controls for the scratch-only card operation driver. */
+static bool s_card_ops;
+static bool s_optional_mounted;
+static unsigned s_guest_writes;
 
 static sa_fn sa_sym(sa_handle handle, const char* name)
 {
@@ -102,6 +107,15 @@ static sa_fn sa_sym(sa_handle handle, const char* name)
 static void sa_log(enum retro_log_level level, const char* fmt, ...)
 {
 	va_list ap;
+	if (s_card_ops)
+	{
+		if (!strcmp(fmt, "saveapi fixture wrote card1\n"))
+			s_guest_writes |= 1;
+		else if (!strcmp(fmt, "saveapi fixture wrote card2\n"))
+			s_guest_writes |= 2;
+		else if (!strcmp(fmt, "saveapi fixture mounted optional card\n"))
+			s_optional_mounted = true;
+	}
 	if (level < RETRO_LOG_WARN)
 		return;
 	if (strstr(fmt, "Unable to auto locate a BIOS image"))
@@ -234,13 +248,13 @@ static bool sa_environment(unsigned cmd, void* data)
 			return s_case->supported;
 		case RETRO_ENVIRONMENT_SET_SAVE_INTERFACE:
 			s_sets++;
-			if (!s_loading || s_gets != 1 || !s_case->supported ||
-				s_case->instance != RETRO_SAVE_INSTANCE_PRIMARY)
+			if (!s_loading || s_gets != 1 || !s_case->supported)
 				s_bad_set = true;
 			if (s_test_cards)
 			{
 				const struct retro_save_interface* iface = (const struct retro_save_interface*)data;
-				if (!sa_check_items(iface))
+				if (!sa_check_items(iface) ||
+					(s_card_ops && s_card_case == SA_MULTITAP && !s_optional_mounted))
 					s_bad_set = true;
 				else if (!s_refuse_set)
 				{
@@ -284,6 +298,18 @@ static bool sa_environment(unsigned cmd, void* data)
 			{
 				s_multitap_queried = true;
 				var->value = "port 1";
+			}
+			else if (s_card_ops && s_test_cards)
+			{
+				if (!strcmp(var->key, "saveapi_fixture_mount_optional") && s_card_case == SA_MULTITAP)
+					var->value = "yes";
+				else if (!strcmp(var->key, "saveapi_fixture_card_write"))
+				{
+					if (!s_case->supported || s_refuse_set)
+						var->value = "card1";
+					else if (s_card_case == SA_PARTIAL && !s_case->allow_dirs)
+						var->value = "both";
+				}
 			}
 			return var->value != NULL;
 		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
@@ -394,7 +420,7 @@ static bool test_instance_startup(const struct sa_core* core,
 		core->unload();
 	}
 	core->deinit();
-	if (s_gets != 1 || s_bad_get || s_bad_set || (!boot && s_sets))
+	if (s_gets != 1 || s_bad_get || s_bad_set || ((!boot || !test->allow_dirs) && s_sets))
 	{
 		fprintf(stderr, "FAIL %s: expected one valid negotiation, saw %u GET (invalid: %u)\n",
 			test->name, s_gets, (unsigned)s_bad_get);
@@ -421,7 +447,7 @@ static bool sa_write_image(const char* path, int byte, unsigned count)
 	return fclose(f) == 0 && ok;
 }
 
-static bool sa_image_is(const char* path, int byte, unsigned size)
+static bool sa_image_is(const char* path, int byte, unsigned size, bool guest_write)
 {
 	unsigned char block[2048];
 	unsigned i;
@@ -432,6 +458,12 @@ static bool sa_image_is(const char* path, int byte, unsigned size)
 	while (ok && size)
 	{
 		ok = fread(block, 1, sizeof(block), f) == sizeof(block);
+		if (guest_write)
+		{
+			ok = ok && block[0] == 0x24;
+			block[0] = (unsigned char)byte;
+			guest_write = false;
+		}
 		for (i = 0; ok && i < sizeof(block); i++)
 			ok = block[i] == byte;
 		size -= sizeof(block);
@@ -447,11 +479,10 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 	char disc[1100], card1[1200], card2[1200], special[1100];
 	struct retro_game_info info;
 	bool loaded, ok;
-	unsigned i, count;
+	unsigned i, count, writes = 0;
 	const bool python = card_case == SA_PYTHON1 || card_case == SA_PYTHON1_DONGLE;
 	const bool dongle = card_case == SA_PYTHON1_DONGLE;
-	const bool persist = test->allow_dirs;
-	const unsigned expected_sets = test->supported && persist && !clear_storage ? 1 : 0;
+	const unsigned expected_sets = test->supported && !clear_storage ? 1 : 0;
 
 	s_case = test;
 	s_test_cards = true;
@@ -462,6 +493,8 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 	s_card_case = card_case;
 	s_accepted_path[0] = '\0';
 	s_multitap_queried = false;
+	s_optional_mounted = false;
+	s_guest_writes = 0;
 	s_can_snapshot = NULL;
 	s_gets = s_sets = s_frames = 0;
 	s_bad_get = s_bad_set = false;
@@ -521,6 +554,15 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 	s_loading = false;
 	sa_marker("LOADED");
 	ok = loaded && s_gets == 1 && !s_bad_get && !s_bad_set && s_sets == expected_sets;
+	if (s_card_ops)
+	{
+		if (!test->supported || refuse)
+			writes = 1;
+		else if (card_case == SA_PARTIAL && !test->allow_dirs)
+			writes = 3;
+		ok = s_guest_writes == writes &&
+			(s_optional_mounted == (card_case == SA_MULTITAP)) && ok;
+	}
 	if (loaded)
 	{
 		if (dongle)
@@ -533,11 +575,8 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 		{
 			char resolved[1200];
 			ok = !sa_partial_path(0, resolved, sizeof(resolved)) && ok;
-			if (persist)
-				ok = sa_partial_path(1, resolved, sizeof(resolved)) == strlen(card2) &&
-					!strcmp(resolved, card2) && ok;
-			else
-				ok = !sa_partial_path(1, resolved, sizeof(resolved)) && ok;
+			ok = sa_partial_path(1, resolved, sizeof(resolved)) == strlen(card2) &&
+				!strcmp(resolved, card2) && ok;
 		}
 		core->run();
 		if (s_can_snapshot)
@@ -550,14 +589,14 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 		if (dongle)
 		{
 			sprintf(special, "%s/arcade.bin", s_system_dir);
-			ok = sa_image_is(special, 0xa5, 8 * 2048) && ok;
+			ok = sa_image_is(special, 0xa5, 8 * 2048, false) && ok;
 		}
 		if (card_case == SA_MULTITAP)
-			ok = s_multitap_queried && sa_image_is(special, 0x36, 0x20000) && ok;
+			ok = s_multitap_queried && sa_image_is(special, 0x36, 0x20000, false) && ok;
 		if (!(dongle && shared))
-			ok = sa_image_is(card1, 0xff, 8 * 1081344) && ok;
+			ok = sa_image_is(card1, 0xff, 8 * 1081344, (writes & 1) && test->allow_dirs) && ok;
 		if (shared)
-			ok = sa_image_is(card2, 0xa5, 0x20000) && ok;
+			ok = sa_image_is(card2, 0xa5, 0x20000, (writes & 2) && test->allow_dirs) && ok;
 		else
 		{
 			struct stat st;
@@ -570,6 +609,9 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 	printf("%s %s: %u SET (expected %u), bad SET %u, loaded %u, frames %u\n",
 		ok ? "ok" : "FAIL", test->name, s_sets, expected_sets, (unsigned)s_bad_set,
 		(unsigned)loaded, s_frames);
+	if (s_card_ops && (writes || card_case == SA_MULTITAP))
+		printf("%s %s: guest write mask %u (expected %u), optional mounted %u\n",
+			ok ? "ok" : "FAIL", test->name, s_guest_writes, writes, (unsigned)s_optional_mounted);
 	return ok;
 
 setup_failed:
@@ -603,7 +645,9 @@ int main(int argc, char** argv)
 		{ { "cards-python1-per-game", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true }, SA_PYTHON1_DONGLE, false },
 		{ { "cards-multitap", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true }, SA_MULTITAP, true },
 		{ { "cards-partial", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true }, SA_PARTIAL, true },
-		{ { "cards-partial-secondary", RETRO_SAVE_INSTANCE_SECONDARY, true, false, false }, SA_PARTIAL, true }
+		{ { "cards-partial-secondary", RETRO_SAVE_INSTANCE_SECONDARY, true, false, false }, SA_PARTIAL, true },
+		{ { "cards-partial-readonly", RETRO_SAVE_INSTANCE_READ_ONLY, true, false, false }, SA_PARTIAL, true },
+		{ { "cards-partial-unknown", 77, true, false, false }, SA_PARTIAL, true }
 	};
 	struct sa_core core;
 	sa_handle handle;
@@ -613,6 +657,7 @@ int main(int argc, char** argv)
 	sa_set_audio_batch_t* set_audio_batch;
 	sa_set_poll_t* set_poll;
 	sa_set_input_t* set_input;
+	const char* card_ops = getenv("LRPS2_SAVEAPI_CARD_OPS");
 	unsigned i;
 	bool ok = true;
 
@@ -627,6 +672,7 @@ int main(int argc, char** argv)
 		fprintf(stderr, "FAIL: cannot load %s\n", argv[1]);
 		return 2;
 	}
+	s_card_ops = card_ops && !strcmp(card_ops, "1");
 	set_environment = (sa_set_environment_t*)sa_sym(handle, "retro_set_environment");
 	set_video = (sa_set_video_t*)sa_sym(handle, "retro_set_video_refresh");
 	set_audio = (sa_set_audio_t*)sa_sym(handle, "retro_set_audio_sample");

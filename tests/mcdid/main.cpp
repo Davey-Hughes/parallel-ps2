@@ -126,6 +126,10 @@ static void test_transient_card(const char* scratch, const char* mode, bool pers
 	emu_set_persistence_allowed(persist);
 	FileMcd_EmuOpen();
 
+	int64_t disk_size;
+	const char* disk_path = FileMcd_GetOpenPath(0, &disk_size);
+	check(disk_path && disk_path == dir + "/" + names[0] && disk_size == sizeof(ps2),
+		"existing PS2 image reports its original path and size");
 	const u64 ps2_before = FileMcd_GetCRC(0, 0);
 	const u64 ps1_before = FileMcd_GetCRC(1, 0);
 	FileMcd_GetSizeInfo(0, 0, &size);
@@ -163,6 +167,8 @@ static void test_transient_card(const char* scratch, const char* mode, bool pers
 		check(short_read_seen && !FileMcd_IsPresent(1, 1) && !FileMcd_GetCRC(1, 1) &&
 			matches(dir + "/short.ps2", ps2, sizeof(ps2)),
 			"a short read is rejected without touching the file");
+		check(!FileMcd_GetOpenPath(4, NULL) && !FileMcd_GetOpenPath(5, NULL),
+			"missing and failed-read cards have no disk path");
 		FileMcd_GetSizeInfo(0, 3, &size);
 		check(FileMcd_IsPresent(0, 3) && size.McdSizeInSectors == 0x4000 &&
 			FileMcd_Read(0, 3, got, 0, sizeof(got)) && got[0] == 0xff &&
@@ -171,6 +177,7 @@ static void test_transient_card(const char* scratch, const char* mode, bool pers
 			"missing configured image gets a writable blank card in RAM");
 	}
 	FileMcd_EmuClose();
+	check(!FileMcd_GetOpenPath(0, NULL), "mounted pathname is cleared at close");
 	vfs_info.iface = NULL;
 	filestream_vfs_init(&vfs_info);
 	if (persist)
@@ -208,6 +215,10 @@ static void test_arcade_card(const char* dir, const u8* id, bool persist)
 	FileMcd_SetIdPath(0, id_path.c_str());
 	emu_set_persistence_allowed(persist);
 	FileMcd_EmuOpen();
+	int64_t disk_size;
+	const char* disk_path = FileMcd_GetOpenPath(0, &disk_size);
+	check(disk_path && disk_path == path && disk_size == sizeof(card),
+		"ECC-less image reports the original disk size, not the raw page size");
 	const u8* mg = FileMcd_GetMagicGateId(0, 0);
 	check(FileMcd_IsPresent(0, 0) && mg && memcmp(mg, id, 8) == 0,
 		"absolute arcade slot 1 path and named ID are mounted");

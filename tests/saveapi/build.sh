@@ -47,7 +47,7 @@ fi
 
 TRACE=${LRPS2_SAVEAPI_TRACE:-"$SCRATCH/syscalls.log"}
 test_status=0
-timeout 300 strace -f -s 128 -e trace=%file,write -o "$TRACE" \
+timeout 300 strace -f -y -s 128 -e trace=%file,write,pwrite64 -o "$TRACE" \
 	"$SCRATCH/saveapi" "$CORE" "$SCRATCH" || test_status=$?
 
 # Hybrid VFS resolves native paths without frontend callbacks. Count every
@@ -60,9 +60,9 @@ for mode in primary secondary read-only unknown legacy; do
 		*)              allow=0 ;;
 	esac
 	awk -v mode="$mode" -v root="$SCRATCH/$mode" -v allow="$allow" '
-		index($0, "write(1, \"saveapi BEGIN " mode "\\n\"") { begin = NR }
-		index($0, "write(1, \"saveapi GET " mode "\\n\"") { get = NR }
-		index($0, "write(1, \"saveapi END " mode "\\n\"") { end = NR }
+		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN " mode "\\n\"") { begin = NR }
+		/ write\(1[<,]/ && index($0, "\"saveapi GET " mode "\\n\"") { get = NR }
+		/ write\(1[<,]/ && index($0, "\"saveapi END " mode "\\n\"") { end = NR }
 		$0 ~ / (mkdir|mkdirat)\(/ {
 			if (!begin && index($0, "\"" root "\""))
 				system_dir = NR
@@ -92,18 +92,17 @@ for mode in primary secondary read-only unknown legacy; do
 done
 
 # Both mounted paths remain core-owned even when the frontend keeps only
-# one item. A new secondary load mounts the same setup read-only and
-# submits no items, as checked by the C fixture.
-for mode in cards-partial cards-partial-secondary; do
+# one item. Non-primary loads describe both paths, but open them read-only.
+for mode in cards-partial cards-partial-secondary cards-partial-readonly cards-partial-unknown; do
 	case "$mode" in
 		cards-partial) access=O_RDWR ;;
 		*)             access=O_RDONLY ;;
 	esac
 	awk -v mode="$mode" -v root="$SCRATCH/$mode/pcsx2/memcards/" -v access="$access" '
-		index($0, "write(1, \"saveapi BEGIN " mode "\\n\"") { begin = NR }
-		index($0, "write(1, \"saveapi LOADED " mode "\\n\"") { loaded = NR }
-		index($0, "write(1, \"saveapi END " mode "\\n\"") { end = NR }
-		begin && !end && index($0, "\"" root "Mcd00") {
+		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN " mode "\\n\"") { begin = NR }
+		/ write\(1[<,]/ && index($0, "\"saveapi LOADED " mode "\\n\"") { loaded = NR }
+		/ write\(1[<,]/ && index($0, "\"saveapi END " mode "\\n\"") { end = NR }
+		begin && !end && (index($0, "\"" root "Mcd00") || index($0, "<" root "Mcd00")) {
 			if (!loaded && $0 ~ / (open|openat)\(/ && index($0, access)) {
 				if (index($0, root "Mcd001.ps2\""))
 					first++
@@ -111,7 +110,7 @@ for mode in cards-partial cards-partial-secondary; do
 					second++
 			}
 			if (access == "O_RDONLY" &&
-			    ($0 ~ / (creat|rename|renameat|renameat2|unlink|unlinkat|truncate)\(/ ||
+			    ($0 ~ / (write|pwrite64|creat|rename|renameat|renameat2|unlink|unlinkat|truncate)\(/ ||
 			    ($0 ~ / (open|openat)\(/ && $0 ~ /O_(CREAT|TRUNC|WRONLY|RDWR)/)))
 				mutations++
 		}
@@ -123,4 +122,17 @@ for mode in cards-partial cards-partial-secondary; do
 		}
 	' "$TRACE" || audit_status=1
 done
+
+if [ "${LRPS2_SAVEAPI_CARD_OPS:-}" = 1 ]; then
+	awk -v path="$SCRATCH/cards-multitap/pcsx2/memcards/Mcd-Multitap1-Slot02.ps2" '
+		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN cards-multitap\\n\"") { begin = NR }
+		/ write\(1[<,]/ && index($0, "\"saveapi LOADED cards-multitap\\n\"") { loaded = NR }
+		begin && !loaded && / (open|openat)\(/ && /O_RDWR/ && index($0, "\"" path "\"") { opened++ }
+		END {
+			printf "audit cards-multitap: optional file mounted with %u writable open(s)\n", opened
+			if (!begin || !loaded || !opened)
+				exit 1
+		}
+	' "$TRACE" || audit_status=1
+fi
 [ "$test_status" -eq 0 ] && [ "$audit_status" -eq 0 ]

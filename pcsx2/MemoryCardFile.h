@@ -41,8 +41,8 @@ void FileMcd_GetDefaultName(char* out, size_t out_size, uint slot);
 uint FileMcd_ConvertToSlot(uint port, uint slot);
 void FileMcd_EmuOpen(void);
 void FileMcd_EmuClose(void);
-/* Borrow the original path of a file-backed mount until the slot closes.
- * NULL for an unmounted or RAM-only slot. Size is the on-disk size. */
+/* Borrow the original disk path until the slot closes, even for a transient
+ * mount. NULL when no image was opened. Size is the original on-disk size. */
 const char* FileMcd_GetOpenPath(unsigned slot, int64_t* size);
 s32 FileMcd_IsPresent(uint port, uint slot);
 /* The card's own MagicGate ID, from <image>.id beside its image (an
