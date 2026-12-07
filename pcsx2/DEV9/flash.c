@@ -18,7 +18,6 @@
 #include "common/Pcsx2Defs.h"
 #include "DEV9.h"
 #include "Persistence.h"
-#include "ps2/BiosTools.h"
 
 #include <compat/strl.h>
 #include <file/file_path.h>
@@ -41,36 +40,25 @@ static u8 data[PAGE_SIZE_ECC], file[CARD_SIZE_ECC];
  * happen when the PS2 side actually reprogrammed something. */
 static bool file_dirty;
 
-/* The flash image lives next to the BIOS like the NVRAM and MEC files
- * do: per-BIOS, inside the system directory, reachable through the VFS.
- * The old code fopen()'d a bare "flash.dat" - whatever directory the
- * frontend happened to be started from, invisible to the VFS and to
- * Android storage - and never wrote anything back at all. */
-static void FlashFilePath(char* out, size_t out_size)
-{
-	strlcpy(out, BiosPath, out_size);
-	path_remove_extension(out);
-	strlcat(out, ".flash", out_size);
-}
+/* Bound to the session's BIOS, including across guest resets. */
+static char s_flash_path[PCSX2_PATH_MAX];
 
 void FLASHsave(void)
 {
-	char path[PCSX2_PATH_MAX];
 	if (!file_dirty)
 		return;
-	if (!emu_persistence_allowed())
+	if (!s_flash_path[0] || !emu_persistence_allowed())
 	{
 		file_dirty = false;
 		return;
 	}
-	FlashFilePath(path, sizeof(path));
-	if (filestream_write_file_atomic(path, file, CARD_SIZE_ECC))
+	if (filestream_write_file_atomic(s_flash_path, file, CARD_SIZE_ECC))
 	{
 		file_dirty = false;
-		log_cb(RETRO_LOG_INFO, "DEV9: flash image saved to %s\n", path);
+		log_cb(RETRO_LOG_INFO, "DEV9: flash image saved to %s\n", s_flash_path);
 	}
 	else
-		log_cb(RETRO_LOG_ERROR, "DEV9: failed to save flash image to %s\n", path);
+		log_cb(RETRO_LOG_ERROR, "DEV9: failed to save flash image to %s\n", s_flash_path);
 }
 
 static void xfromman_call20_calculateXors(unsigned char buffer[128], unsigned char blah[4]);
@@ -127,19 +115,24 @@ static void flash_reset_registers(void)
 
 void FLASHinit(void)
 {
-	char path[PCSX2_PATH_MAX];
-	RFILE* fd;
+	s_flash_path[0] = '\0';
+	file_dirty = false;
+	cmd = (u32)-1;
+	flash_reset_registers();
+}
+
+static void flash_load_image(void)
+{
+	RFILE* fd = NULL;
 	int64_t got = 0;
 
-	flash_reset_registers();
-	/* Flush persistent pages before a guest reset reloads the image. */
-	FLASHsave();
-
-	FlashFilePath(path, sizeof(path));
-	fd = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
-	/* Legacy location: read-only migration, new saves go beside the BIOS. */
-	if (!fd)
-		fd = filestream_open("flash.dat", RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+	if (s_flash_path[0])
+	{
+		fd = filestream_open(s_flash_path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+		/* Legacy location: read-only migration, new saves go beside the BIOS. */
+		if (!fd)
+			fd = filestream_open("flash.dat", RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+	}
 	if (fd)
 	{
 		got = filestream_read(fd, file, CARD_SIZE_ECC);
@@ -152,6 +145,18 @@ void FLASHinit(void)
 	if (got < CARD_SIZE_ECC)
 		memset(file + (size_t)got, 0xFF, CARD_SIZE_ECC - (size_t)got);
 	file_dirty = false;
+}
+
+void DEV9loadFlash(const char* bios_path)
+{
+	s_flash_path[0] = '\0';
+	if (bios_path && *bios_path)
+	{
+		strlcpy(s_flash_path, bios_path, sizeof(s_flash_path));
+		path_remove_extension(s_flash_path);
+		strlcat(s_flash_path, ".flash", sizeof(s_flash_path));
+	}
+	flash_load_image();
 }
 
 u32 FLASHread32(u32 addr, int size)
@@ -283,10 +288,12 @@ void FLASHwrite32(u32 addr, u32 value, int size)
 					addrbyte = 0;
 					break;
 				case SM_CMD_RESET:
-					if (emu_persistence_allowed())
-						FLASHinit();
-					else
-						flash_reset_registers();
+					flash_reset_registers();
+					if (s_flash_path[0] && emu_persistence_allowed())
+					{
+						FLASHsave();
+						flash_load_image();
+					}
 					break;
 				case SM_CMD_WRITEDATA:
 					counter = 0;

@@ -39,6 +39,7 @@ struct sa_core
 	sa_fn deinit;
 	sa_fn unload;
 	sa_fn run;
+	sa_fn reset;
 	sa_load_t* load;
 };
 
@@ -381,10 +382,13 @@ static bool sa_check_firmware(const char* ext, bool expected, long size)
 	return false;
 }
 
+static bool sa_write_image(const char* path, int byte, unsigned count);
+
 static bool test_instance_startup(const struct sa_core* core,
-	const char* scratch, const struct sa_case* test, bool boot)
+	const char* scratch, const struct sa_case* test, int flash_byte)
 {
 	char path[1100];
+	const bool boot = flash_byte >= 0;
 	bool loaded;
 	bool ok = true;
 	unsigned i;
@@ -395,8 +399,12 @@ static bool test_instance_startup(const struct sa_core* core,
 	sprintf(s_system_dir, "%s/%s", scratch, test->name);
 	if (sa_mkdir(s_system_dir) != 0)
 		goto setup_failed;
-	if (boot && !sa_prepare_boot(s_system_dir))
-		goto setup_failed;
+	if (boot)
+	{
+		sprintf(path, "%s/pcsx2/bios/saveapi.flash", s_system_dir);
+		if (!sa_prepare_boot(s_system_dir) || !sa_write_image(path, flash_byte, 528))
+			goto setup_failed;
+	}
 	sa_marker("BEGIN");
 	core->init();
 	s_loading = true;
@@ -432,6 +440,8 @@ static bool test_instance_startup(const struct sa_core* core,
 			fprintf(stderr, "FAIL %s: expected 8 presented frames\n", test->name);
 			ok = false;
 		}
+		if (!test->allow_dirs)
+			core->reset();
 		core->unload();
 		ok = sa_check_firmware("nvm", test->allow_dirs, 1024) && ok;
 	}
@@ -699,10 +709,11 @@ int main(int argc, char** argv)
 	core.deinit = sa_sym(handle, "retro_deinit");
 	core.unload = sa_sym(handle, "retro_unload_game");
 	core.run = sa_sym(handle, "retro_run");
+	core.reset = sa_sym(handle, "retro_reset");
 	core.load = (sa_load_t*)sa_sym(handle, "retro_load_game");
 	if (!set_environment || !set_video || !set_audio || !set_audio_batch ||
 		!set_poll || !set_input || !core.init || !core.deinit ||
-		!core.unload || !core.run || !core.load)
+		!core.unload || !core.run || !core.reset || !core.load)
 	{
 		fprintf(stderr, "FAIL: core is missing a libretro export\n");
 		return 2;
@@ -716,10 +727,10 @@ int main(int argc, char** argv)
 	set_poll(sa_poll);
 	set_input(sa_input);
 	for (i = 0; i < sizeof(s_startup) / sizeof(s_startup[0]); i++)
-		if (!test_instance_startup(&core, argv[2], &s_startup[i], false))
+		if (!test_instance_startup(&core, argv[2], &s_startup[i], -1))
 			ok = false;
 	for (i = 0; i < sizeof(reuse) / sizeof(reuse[0]); i++)
-		if (!test_instance_startup(&core, argv[2], &reuse[i], true))
+		if (!test_instance_startup(&core, argv[2], &reuse[i], (int)(i + 1) * 0x11))
 			ok = false;
 	for (i = 0; i < sizeof(descriptor) / sizeof(descriptor[0]); i++)
 		if (!test_card_descriptors(&core, argv[2], &descriptor[i], i != 1, i == 2, i == 3, i == 4, SA_ORDINARY))

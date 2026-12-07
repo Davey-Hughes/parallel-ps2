@@ -7,6 +7,7 @@
 #include <vfs/vfs_implementation.h>
 
 static unsigned persistence_attempts;
+static unsigned persistence_read_opens;
 static bool persistence_reject_writes;
 
 static struct retro_vfs_file_handle* RETRO_CALLCONV audit_open(
@@ -18,6 +19,8 @@ static struct retro_vfs_file_handle* RETRO_CALLCONV audit_open(
 		if (persistence_reject_writes)
 			return NULL;
 	}
+	else
+		persistence_read_opens++;
 	return (struct retro_vfs_file_handle*)retro_vfs_file_open_impl(path, mode, hints);
 }
 
@@ -54,6 +57,7 @@ static void audit_persistence(bool enabled)
 	filestream_vfs_init(&info);
 	path_vfs_init(&info);
 	persistence_attempts = 0;
+	persistence_read_opens = 0;
 	persistence_reject_writes = false;
 }
 

@@ -305,27 +305,46 @@ static void flash_program(unsigned page, unsigned word)
 static void test_flash(bool existing, bool primary)
 {
 	unsigned char image[528];
-	unsigned original = existing ? 0x3c3c3c3cu : 0xffffffffu;
+	unsigned original = existing || primary ? 0x3c3c3c3cu : 0xffffffffu;
 	const unsigned program = 0x12345678;
+	unsigned reads_before_reset;
 	FILE* f;
 	unsigned saved = 0;
 
 	enter_case(primary ? "flash-primary" : existing ? "flash-existing" : "flash-missing");
-	strcpy(BiosPath, "bios.bin");
+	strcpy(BiosPath, "stale.bin");
 	memset(image, 0x3c, sizeof(image));
+	write_file("stale.flash", image, sizeof(image));
 	if (existing)
 		write_file("bios.flash", image, sizeof(image));
+	if (primary)
+		write_file("flash.dat", image, sizeof(image));
 	persistence_allowed = primary;
 	audit_persistence(true);
 	DEV9init();
+	check(!persistence_read_opens, "DEV9 init does not probe flash before BIOS load");
+	DEV9loadFlash("bios.bin");
 	check(flash_read_first(0) == original, "DEV9 reads initial flash page");
 	flash_program(0, program);
 	check(flash_read_first(0) == program, "DEV9 reads guest-programmed flash page");
-	if (!primary)
+	reads_before_reset = persistence_read_opens;
+	FLASHwrite32(FLASH_R_CMD, SM_CMD_RESET, 4);
+	check(flash_read_first(0) == program, "guest flash reset retains programmed bytes");
+	if (primary)
 	{
-		FLASHwrite32(FLASH_R_CMD, SM_CMD_RESET, 4);
-		check(flash_read_first(0) == program, "guest flash reset retains programmed bytes");
-		check(!persistence_attempts, "guest flash reset makes no persistence attempt");
+		check(persistence_read_opens == reads_before_reset + 1,
+			"primary guest reset reloads the session BIOS sidecar");
+		f = fopen("bios.flash", "rb");
+		check(f && fread(&saved, sizeof(saved), 1, f) == 1 && saved == program,
+			"primary guest reset flushes to the session BIOS sidecar");
+		if (f)
+			fclose(f);
+		flash_program(0, program + 1);
+	}
+	else
+	{
+		check(!persistence_attempts && persistence_read_opens == reads_before_reset,
+			"transient guest reset makes no flash I/O attempt");
 		flash_program(1, program + 1);
 		check(flash_read_first(1) == program + 1, "flash is dirty again before teardown");
 	}
@@ -334,10 +353,11 @@ static void test_flash(bool existing, bool primary)
 	if (primary)
 	{
 		f = fopen("bios.flash", "rb");
-		check(f && fread(&saved, sizeof(saved), 1, f) == 1 && saved == program &&
+		check(f && fread(&saved, sizeof(saved), 1, f) == 1 && saved == program + 1 &&
 			persistence_attempts, "primary DEV9 teardown persists the programmed page");
 		if (f)
 			fclose(f);
+		check(same_file("flash.dat", image, sizeof(image)), "legacy flash fallback stays unchanged");
 	}
 	else
 	{
@@ -347,12 +367,38 @@ static void test_flash(bool existing, bool primary)
 		persistence_allowed = true;
 		persistence_attempts = 0;
 		DEV9init();
+		DEV9loadFlash("bios.bin");
 		check(!persistence_attempts && flash_read_first(0) == original && flash_read_first(1) == 0xffffffffu,
 			"later primary boot discards transient pages without flushing them");
 		DEV9shutdown();
 	}
+	check(same_file("stale.flash", image, sizeof(image)), "the previous BIOS sidecar stays unchanged");
 	audit_persistence(false);
 	persistence_allowed = true;
+	leave_case();
+}
+
+static void test_flash_failed_bios(void)
+{
+	unsigned char image[528];
+
+	enter_case("flash-failed-bios");
+	memset(image, 0x3c, sizeof(image));
+	write_file("stale.flash", image, sizeof(image));
+	write_file("flash.dat", image, sizeof(image));
+	audit_persistence(true);
+	DEV9init();
+	DEV9loadFlash(NULL);
+	check(!persistence_read_opens && flash_read_first(0) == 0xffffffffu,
+		"failed BIOS boot starts erased without reading a sidecar or legacy flash");
+	flash_program(0, 0x12345678);
+	FLASHwrite32(FLASH_R_CMD, SM_CMD_RESET, 4);
+	DEV9shutdown();
+	check(!persistence_read_opens && !persistence_attempts &&
+		same_file("stale.flash", image, sizeof(image)) &&
+		same_file("flash.dat", image, sizeof(image)),
+		"failed BIOS boot cannot read or write stale flash through reset or teardown");
+	audit_persistence(false);
 	leave_case();
 }
 
@@ -432,6 +478,7 @@ int main(void)
 	test_flash(false, false);
 	test_flash(true, false);
 	test_flash(false, true);
+	test_flash_failed_bios();
 
 	if (failures)
 	{

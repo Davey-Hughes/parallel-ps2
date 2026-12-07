@@ -43,6 +43,7 @@ BIOS
 #include "../common/SingleRegisterTypes.h"
 #include "MemoryTypes.h"
 #include "Memory.h"
+#include "VMManager.h"
 #include "vtlb.h"
 #include "Hw.h"
 #include "IopHw.h"
@@ -563,6 +564,7 @@ void memBindConditionalHandlers(bool intc_stat_hack, bool thread_vu1)
 static void ee_memory_reset(void)
 {
 	u32 page;
+	bool bios_loaded;
 
 	memset(eeMem, 0, EE_MEMORY_RESERVE_SIZE);
 
@@ -651,8 +653,12 @@ static void ee_memory_reset(void)
 	vtlb_VMap(0x00000000,0x00000000,0x20000000);
 	vtlb_VMapUnmap(0x20000000,0x60000000);
 
-	if (!LoadBIOS())
+	bios_loaded = LoadBIOS();
+	if (!bios_loaded)
 		log_cb(RETRO_LOG_ERROR, "Failed to load BIOS\n");
+
+	if (vm_get_state() == VM_STATE_INITIALIZING)
+		DEV9loadFlash(bios_loaded ? BiosPath : NULL);
 
 	/* After the BIOS load: it depends on the BIOS version. */
 	cdvdLoadNVRAM();

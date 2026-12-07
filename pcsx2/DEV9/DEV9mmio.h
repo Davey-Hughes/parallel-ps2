@@ -17,6 +17,8 @@ void DEV9write32(u32 addr, u32 value);
 
 struct Pcsx2Config;
 s32 DEV9init(void);
+/* Once at boot after the BIOS load, with NULL on failure. */
+void DEV9loadFlash(const char* bios_path);
 void DEV9close(void);
 s32 DEV9open(void);
 void DEV9shutdown(void);

@@ -98,20 +98,35 @@ for mode in boot-primary-first boot-secondary boot-primary-again; do
 		boot-secondary) allow=0 ;;
 		*)              allow=1 ;;
 	esac
-	awk -v mode="$mode" -v root="$SCRATCH/$mode/pcsx2/bios/saveapi." -v allow="$allow" '
+	awk -v mode="$mode" -v scratch="$SCRATCH/" -v root="$SCRATCH/$mode/pcsx2/bios/saveapi." -v allow="$allow" '
 		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN " mode "\\n\"") { begin = NR }
 		/ write\(1[<,]/ && index($0, "\"saveapi END " mode "\\n\"") { end = NR }
-		begin && !end && (($0 ~ / (write|pwrite64)\(/ && index($0, "<" root)) ||
-		    $0 ~ / (creat|rename|renameat|renameat2|unlink|unlinkat|truncate)\(/ ||
-		    ($0 ~ / (open|openat)\(/ && $0 ~ /O_(CREAT|TRUNC|WRONLY|RDWR)/)) {
-			if (index($0, root "mec")) mec++
-			if (index($0, root "nvm")) nvm++
-			if (index($0, root "flash")) flash++
+		begin && !end {
+			open = $0 ~ / (open|openat)\(/
+			write_open = open && $0 ~ /O_(CREAT|TRUNC|WRONLY|RDWR)/
+			mutates = write_open || $0 ~ / (creat|rename|renameat|renameat2|unlink|unlinkat|truncate)\(/
+			is_write = $0 ~ / (write|pwrite64)\(/
+			# For writes, inspect the descriptor annotation, never the data.
+			path = is_write ? substr($0, 1, index($0, ",") - 1) : $0
+			if (mutates || is_write) {
+				if (index(path, root "mec")) mec++
+				if (index(path, root "nvm")) nvm++
+			}
+			if (index(path, scratch) && index(path, "/pcsx2/bios/saveapi.flash")) {
+				if (index(path, root "flash")) {
+					if (mutates || is_write) flash++
+					if (open && !write_open && /O_RDONLY/) read_here++
+				} else {
+					if (mutates || is_write) other_write++
+					if (open && !write_open && /O_RDONLY/) other_read++
+				}
+			}
 		}
 		END {
-			printf "audit %s firmware: MEC %u, NVRAM %u, flash %u mutation attempts\n",
-				mode, mec, nvm, flash
-			if (!begin || !end || (allow ? !mec || !nvm : mec || nvm || flash))
+			printf "audit %s: flash read opens current %u other %u; mutation attempts MEC %u NVRAM %u flash current %u other %u\n",
+				mode, read_here, other_read, mec, nvm, flash, other_write
+			if (!begin || !end || !read_here || other_read || other_write ||
+			    (allow ? !mec || !nvm : mec || nvm || flash || read_here != 1))
 				exit 1
 		}
 	' "$TRACE" || audit_status=1
