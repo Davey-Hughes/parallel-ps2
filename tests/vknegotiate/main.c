@@ -2001,7 +2001,10 @@ int main(int argc, char** argv)
 	vn_alloc_poison = getenv("VN_POISON_ALLOCS") != NULL;
 #endif
 	if (getenv("VN_SAVE_INSTANCE"))
+	{
 		puts("saveapi cache audit begin");
+		fflush(stdout);
+	}
 	h = vn_dlopen(argv[1]);
 	if (!h)
 		VN_FAIL("cannot load %s", argv[1]);
@@ -2431,6 +2434,8 @@ int main(int argc, char** argv)
 				}
 			}
 		}
+		else if (getenv("VN_SAVE_INSTANCE"))
+			VN_FAIL("Save API audit could not round-trip a %lu-byte state", (unsigned long)size);
 		else
 			printf("  savestate: not available (%u bytes)\n", (unsigned)size);
 		free(state);
@@ -2445,7 +2450,11 @@ int main(int argc, char** argv)
 teardown:
 	/* RetroArch's order (core_unload_game): context, content, device. */
 	if (s_hw.context_destroy)
+	{
 		s_hw.context_destroy();
+		if (getenv("VN_SAVE_INSTANCE"))
+			puts("  Save API audit: context destroyed");
+	}
 	unload_game();
 	if (s_iface->destroy_device)
 		s_iface->destroy_device();

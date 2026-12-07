@@ -21,7 +21,7 @@ trace_command()
 	trace_file=$2
 	shift 2
 	timeout "$limit" strace -f -y -s 512 \
-		-e trace=%file,write,writev,pwrite64,pwritev,pwritev2,ftruncate,fallocate,fsync,fdatasync,fchmod,fchown,fsetxattr,fremovexattr,copy_file_range,splice,sendfile,mmap,mmap2 \
+		-e trace=%file,fchdir,write,writev,pwrite64,pwritev,pwritev2,ftruncate,fallocate,fsync,fdatasync,fchmod,fchown,fsetxattr,fremovexattr,copy_file_range,splice,sendfile,mmap,mmap2 \
 		-o "$trace_file" "$@"
 }
 
@@ -70,6 +70,9 @@ for backend in vk pgs sw; do
 		system="$WORK/$key"
 		cache="$system/pcsx2/cache"
 		mkdir -p "$cache" "$system/pcsx2/bios" "$system/tmp"
+		for dir in home config cache data state saves content; do
+			mkdir -p "$system/$dir"
+		done
 		instance=secondary
 		options=
 		if [ "$lane" = primary ]; then
@@ -89,12 +92,16 @@ for backend in vk pgs sw; do
 				done
 			fi
 		fi
-		cp -R "$cache" "$system/before"
+		# vknegotiate installs this fixture before the audit marker.
+		cp "$WORK/$bios.bin" "$system/pcsx2/bios/lrps2_vknegotiate.bin"
+		cp -R "$system" "$WORK/$key-before"
 		trace="$WORK/$key.trace"
 		log="$WORK/$key.log"
 		if ! (
 			cd "$system"
 			export TMPDIR="$system/tmp" TMP="$system/tmp" TEMP="$system/tmp"
+			export HOME="$system/home" XDG_CONFIG_HOME="$system/config" XDG_CACHE_HOME="$system/cache"
+			export XDG_DATA_HOME="$system/data" XDG_STATE_HOME="$system/state"
 			export VN_SAVE_INSTANCE="$instance" VN_RENDERER="$renderer" LRPS2_BIOS="$WORK/$bios.bin"
 			export VN_OPTIONS="$options" VN_OPTIONS_AT='16:pcsx2_disable_shader_cache=disabled;pcsx2_deinterlace_mode=Bob BFF'
 			export VN_VERBOSE=1 VN_FRAMES=45 VN_HASH_IMAGE=1 VN_COUNT_PIPELINES=1 VN_IDLE_BIOS=1
@@ -103,6 +110,8 @@ for backend in vk pgs sw; do
 			! grep -q "Save API instance: $instance" "$log" ||
 			! grep -q 'options refreshed at run 16' "$log" ||
 			! grep -q 'image: .*hash ' "$log" ||
+			! grep -q 'savestate round trip:' "$log" ||
+			! grep -q 'Save API audit: context destroyed' "$log" ||
 			! grep -q '^vknegotiate v2: ok' "$log"; then
 			cat "$log"
 			echo "FAIL: $key did not boot, draw and close through Save API"
@@ -117,7 +126,7 @@ for backend in vk pgs sw; do
 				pgs) [ -s "$cache/pgs_pipeline_cache.bin" ] && [ -s "$cache/pgs_pipeline_list.bin" ] ;;
 				sw) find "$cache" -name 'sw_draw_keys_*.bin' -size +0c | grep -q . ;;
 			esac || { echo "FAIL: $key did not emit its caches"; fail=1; }
-		elif ! diff -r "$system/before" "$cache"; then
+		elif ! diff -r "$WORK/$key-before" "$system"; then
 			fail=1
 		fi
 		picture=$(sed -n 's/.*image: .*hash //p' "$log")

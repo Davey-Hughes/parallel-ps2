@@ -13,12 +13,15 @@
 #include <direct.h>
 #include <windows.h>
 #define sa_dlopen(path) LoadLibraryA(path)
+#define sa_chdir(path) _chdir(path)
 #define sa_mkdir(path) _mkdir(path)
 #define sa_isdir(st) (((st).st_mode & _S_IFMT) == _S_IFDIR)
 typedef HMODULE sa_handle;
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #define sa_dlopen(path) dlopen((path), RTLD_NOW | RTLD_LOCAL)
+#define sa_chdir(path) chdir(path)
 #define sa_mkdir(path) mkdir((path), 0755)
 #define sa_isdir(st) S_ISDIR((st).st_mode)
 typedef void* sa_handle;
@@ -32,6 +35,10 @@ typedef void sa_set_audio_batch_t(retro_audio_sample_batch_t);
 typedef void sa_set_poll_t(retro_input_poll_t);
 typedef void sa_set_input_t(retro_input_state_t);
 typedef bool sa_load_t(const struct retro_game_info*);
+typedef size_t sa_size_t(void);
+typedef bool sa_serialize_t(void*, size_t);
+typedef bool sa_unserialize_t(const void*, size_t);
+typedef void* sa_memory_t(unsigned);
 
 struct sa_core
 {
@@ -41,6 +48,10 @@ struct sa_core
 	sa_fn run;
 	sa_fn reset;
 	sa_load_t* load;
+	sa_size_t* state_size;
+	sa_serialize_t* serialize;
+	sa_unserialize_t* unserialize;
+	sa_memory_t* memory;
 };
 
 struct sa_case
@@ -58,6 +69,19 @@ static const struct sa_case s_startup[] = {
 	{ "read-only", RETRO_SAVE_INSTANCE_READ_ONLY, true, true, false },
 	{ "unknown", 77, true, true, false },
 	{ "legacy", RETRO_SAVE_INSTANCE_SECONDARY, false, false, true }
+};
+
+static const struct sa_case s_lifecycle[] = {
+	{ "failed-secondary", RETRO_SAVE_INSTANCE_SECONDARY, true, false, false },
+	{ "boot-primary-first", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
+	{ "boot-secondary", RETRO_SAVE_INSTANCE_SECONDARY, true, false, false },
+	{ "boot-primary-again", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true },
+	{ "failed-read-only", RETRO_SAVE_INSTANCE_READ_ONLY, true, true, false },
+	{ "boot-legacy", RETRO_SAVE_INSTANCE_SECONDARY, false, false, true },
+	{ "boot-read-only", RETRO_SAVE_INSTANCE_READ_ONLY, true, true, false },
+	{ "failed-unknown", 77, true, true, false },
+	{ "boot-unknown", 77, true, true, false },
+	{ "boot-primary-last", RETRO_SAVE_INSTANCE_PRIMARY, true, false, true }
 };
 
 static const char* const s_folders[] = {
@@ -94,6 +118,39 @@ static bool s_multitap_queried;
 static bool s_card_ops;
 static bool s_optional_mounted;
 static unsigned s_guest_writes;
+static bool s_observe_vfs;
+static unsigned s_vfs_mutations;
+
+static int sa_vfs_mutation(const char* op, const char* path, const char* other)
+{
+	s_vfs_mutations++;
+	fprintf(stderr, "saveapi VFS %s %s %s\n", op, path, other);
+	return -1;
+}
+
+static struct retro_vfs_file_handle* RETRO_CALLCONV sa_vfs_open(
+	const char* path, unsigned mode, unsigned hints)
+{
+	(void)hints;
+	if (mode & RETRO_VFS_FILE_ACCESS_WRITE)
+		sa_vfs_mutation("open", path, "");
+	return NULL;
+}
+
+static int RETRO_CALLCONV sa_vfs_remove(const char* path)
+{
+	return sa_vfs_mutation("remove", path, "");
+}
+
+static int RETRO_CALLCONV sa_vfs_rename(const char* from, const char* to)
+{
+	return sa_vfs_mutation("rename", from, to);
+}
+
+static int RETRO_CALLCONV sa_vfs_mkdir(const char* path)
+{
+	return sa_vfs_mutation("mkdir", path, "");
+}
 
 static sa_fn sa_sym(sa_handle handle, const char* name)
 {
@@ -210,10 +267,25 @@ static size_t RETRO_CALLCONV sa_partial_path(unsigned item, char* buf, size_t le
 
 static bool sa_environment(unsigned cmd, void* data)
 {
+	static struct retro_vfs_interface vfs;
 	struct retro_variable* var;
 	struct retro_save_frontend_interface* save;
 	switch (cmd)
 	{
+		case RETRO_ENVIRONMENT_GET_VFS_INTERFACE:
+		{
+			struct retro_vfs_interface_info* info = (struct retro_vfs_interface_info*)data;
+			if (!s_observe_vfs || info->required_interface_version != 3)
+				return false;
+			/* The observer rejects fallback paths; it never lends a
+			 * file handle. Plain paths take the real native backend. */
+			vfs.open = sa_vfs_open;
+			vfs.remove = sa_vfs_remove;
+			vfs.rename = sa_vfs_rename;
+			vfs.mkdir = sa_vfs_mkdir;
+			info->iface = &vfs;
+			return true;
+		}
 		case RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE:
 			if (!s_case)
 			{
@@ -274,7 +346,7 @@ static bool sa_environment(unsigned cmd, void* data)
 			*(const char**)data = s_system_dir;
 			return true;
 		case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
-			*(const char**)data = s_test_cards ? s_save_dir : s_system_dir;
+			*(const char**)data = s_save_dir[0] ? s_save_dir : s_system_dir;
 			return true;
 		case RETRO_ENVIRONMENT_GET_LANGUAGE:
 			*(unsigned*)data = RETRO_LANGUAGE_ENGLISH;
@@ -391,8 +463,43 @@ static bool sa_check_firmware(const char* ext, bool expected, long size)
 
 static bool sa_write_image(const char* path, int byte, unsigned count);
 
+static bool sa_prepare_startup(int flash_byte)
+{
+	char path[1100];
+	if (sa_mkdir(s_system_dir))
+		return false;
+	if (flash_byte < 0)
+		return true;
+	sprintf(path, "%s/pcsx2/bios/saveapi.flash", s_system_dir);
+	return sa_prepare_boot(s_system_dir) && sa_write_image(path, flash_byte, 528);
+}
+
+static bool sa_check_state(const struct sa_core* core)
+{
+	const size_t size = core->state_size();
+	void* state = size ? malloc(size) : NULL;
+	bool saved = false, restored = false;
+	if (state && core->serialize(state, size))
+	{
+		/* The EE is parked. Change an otherwise unused byte of guest RAM
+		 * and require the saved value to come back through the core. */
+		unsigned char* ram = (unsigned char*)core->memory(RETRO_MEMORY_SYSTEM_RAM);
+		if (ram)
+		{
+			unsigned char expected = ram[0x100000];
+			saved = true;
+			ram[0x100000] ^= 0xff;
+			restored = core->unserialize(state, size) && ram[0x100000] == expected;
+		}
+	}
+	free(state);
+	printf("saveapi %s: state %lu bytes, saved %u, restored RAM %u\n",
+		s_case->name, (unsigned long)size, (unsigned)saved, (unsigned)restored);
+	return saved && restored;
+}
+
 static bool test_instance_startup(const struct sa_core* core,
-	const char* scratch, const struct sa_case* test, int flash_byte)
+	const char* scratch, const struct sa_case* test, int flash_byte, bool lifecycle)
 {
 	char path[1100];
 	const bool boot = flash_byte >= 0;
@@ -402,15 +509,22 @@ static bool test_instance_startup(const struct sa_core* core,
 
 	s_case = test;
 	s_gets = s_frames = s_sets = 0;
+	s_vfs_mutations = 0;
 	s_bad_get = s_missing_bios = s_bad_set = false;
 	sprintf(s_system_dir, "%s/%s", scratch, test->name);
-	if (sa_mkdir(s_system_dir) != 0)
-		goto setup_failed;
-	if (boot)
+	if (!lifecycle && !sa_prepare_startup(flash_byte))
 	{
-		sprintf(path, "%s/pcsx2/bios/saveapi.flash", s_system_dir);
-		if (!sa_prepare_boot(s_system_dir) || !sa_write_image(path, flash_byte, 528))
-			goto setup_failed;
+		fprintf(stderr, "FAIL %s: cannot set up system directory or BIOS (%d)\n", test->name, errno);
+		return false;
+	}
+	if (lifecycle)
+	{
+		sprintf(path, "%s/cwd", s_system_dir);
+		if (sa_chdir(path))
+		{
+			fprintf(stderr, "FAIL %s: cannot enter %s (%d)\n", test->name, path, errno);
+			return false;
+		}
 	}
 	sa_marker("BEGIN");
 	core->init();
@@ -447,12 +561,27 @@ static bool test_instance_startup(const struct sa_core* core,
 			fprintf(stderr, "FAIL %s: expected 8 presented frames\n", test->name);
 			ok = false;
 		}
-		if (!test->allow_dirs)
+		if (lifecycle || !test->allow_dirs)
 			core->reset();
+		if (lifecycle)
+		{
+			core->run();
+			ok = sa_check_state(core) && ok;
+			i = s_frames;
+			core->run();
+			if (s_frames != i + 1)
+				ok = false;
+		}
 		core->unload();
 		ok = sa_check_firmware("nvm", test->allow_dirs, 1024) && ok;
 	}
 	core->deinit();
+	if (lifecycle)
+	{
+		printf("saveapi %s: %u frontend VFS mutation attempts\n", test->name, s_vfs_mutations);
+		if (s_vfs_mutations)
+			ok = false;
+	}
 	if (s_gets != 1 || s_bad_get || s_bad_set || ((!boot || !test->allow_dirs) && s_sets))
 	{
 		fprintf(stderr, "FAIL %s: expected one valid negotiation, saw %u GET (invalid: %u)\n",
@@ -461,10 +590,6 @@ static bool test_instance_startup(const struct sa_core* core,
 	}
 	sa_marker("END");
 	return ok;
-
-setup_failed:
-	fprintf(stderr, "FAIL %s: cannot set up system directory or BIOS (%d)\n", test->name, errno);
-	return false;
 }
 
 static bool sa_write_image(const char* path, int byte, unsigned count)
@@ -638,6 +763,7 @@ static bool test_card_descriptors(const struct sa_core* core, const char* scratc
 		}
 	}
 	core->deinit();
+	ok = s_sets == expected_sets && !s_bad_set && s_gets == 1 && !s_bad_get && ok;
 	sa_marker("END");
 	printf("%s %s: %u SET (expected %u), bad SET %u, loaded %u, frames %u\n",
 		ok ? "ok" : "FAIL", test->name, s_sets, expected_sets, (unsigned)s_bad_set,
@@ -776,11 +902,33 @@ int main(int argc, char** argv)
 	const char* card_ops = getenv("LRPS2_SAVEAPI_CARD_OPS");
 	unsigned i;
 	bool ok = true;
+	bool lifecycle = argc == 4 && !strcmp(argv[3], "--lifecycle");
+	bool prepare = argc == 4 && !strcmp(argv[3], "--prepare-lifecycle");
+	bool probe_vfs = argc == 4 && !strcmp(argv[3], "--probe-vfs");
 
-	if (argc != 3 || strlen(argv[2]) + 48 >= sizeof(s_system_dir))
+	if ((argc != 3 && !lifecycle && !prepare && !probe_vfs) ||
+		strlen(argv[2]) + 48 >= sizeof(s_system_dir))
 	{
-		fprintf(stderr, "usage: saveapi <core> <scratch-dir>\n");
+		fprintf(stderr, "usage: saveapi <core> <scratch-dir> [--prepare-lifecycle|--lifecycle|--probe-vfs]\n");
 		return 2;
+	}
+	if (prepare)
+	{
+		for (i = 0; i < sizeof(s_lifecycle) / sizeof(s_lifecycle[0]); i++)
+		{
+			const char* name = s_lifecycle[i].name;
+			char path[1100];
+			sprintf(s_system_dir, "%s/%s", argv[2], name);
+			if (!sa_prepare_startup(!strncmp(name, "boot-", 5) ? (int)i + 1 : -1))
+				return 1;
+			sprintf(path, "%s/cwd", s_system_dir);
+			if (sa_mkdir(path))
+				return 1;
+			sprintf(path, "%s/cwd/eeprom.dat", s_system_dir);
+			if (!sa_write_image(path, 0x36, 1))
+				return 1;
+		}
+		return 0;
 	}
 	handle = sa_dlopen(argv[1]);
 	if (!handle)
@@ -789,6 +937,7 @@ int main(int argc, char** argv)
 		return 2;
 	}
 	s_card_ops = card_ops && !strcmp(card_ops, "1");
+	s_observe_vfs = lifecycle || probe_vfs;
 	set_environment = (sa_set_environment_t*)sa_sym(handle, "retro_set_environment");
 	set_video = (sa_set_video_t*)sa_sym(handle, "retro_set_video_refresh");
 	set_audio = (sa_set_audio_t*)sa_sym(handle, "retro_set_audio_sample");
@@ -801,9 +950,14 @@ int main(int argc, char** argv)
 	core.run = sa_sym(handle, "retro_run");
 	core.reset = sa_sym(handle, "retro_reset");
 	core.load = (sa_load_t*)sa_sym(handle, "retro_load_game");
+	core.state_size = (sa_size_t*)sa_sym(handle, "retro_serialize_size");
+	core.serialize = (sa_serialize_t*)sa_sym(handle, "retro_serialize");
+	core.unserialize = (sa_unserialize_t*)sa_sym(handle, "retro_unserialize");
+	core.memory = (sa_memory_t*)sa_sym(handle, "retro_get_memory_data");
 	if (!set_environment || !set_video || !set_audio || !set_audio_batch ||
 		!set_poll || !set_input || !core.init || !core.deinit ||
-		!core.unload || !core.run || !core.reset || !core.load)
+		!core.unload || !core.run || !core.reset || !core.load ||
+		!core.state_size || !core.serialize || !core.unserialize || !core.memory)
 	{
 		fprintf(stderr, "FAIL: core is missing a libretro export\n");
 		return 2;
@@ -816,11 +970,52 @@ int main(int argc, char** argv)
 	set_audio_batch(sa_audio_batch);
 	set_poll(sa_poll);
 	set_input(sa_input);
+	if (probe_vfs)
+	{
+		struct retro_game_info info;
+		char disc[1100];
+		s_test_cards = s_clear_storage = true;
+		strcpy(s_save_dir, "fixture://saves");
+		for (i = 0; i < 2; i++)
+		{
+			bool loaded;
+			s_case = &s_startup[i];
+			sprintf(s_system_dir, "%s/%s", argv[2], s_case->name);
+			sprintf(disc, "%s/vfs.iso", s_system_dir);
+			if (sa_mkdir(s_system_dir) || !sa_prepare_boot(s_system_dir) ||
+				!sa_write_image(disc, 0, 64))
+				return 1;
+			memset(&info, 0, sizeof(info));
+			info.path = disc;
+			s_gets = s_vfs_mutations = 0;
+			s_bad_get = false;
+			core.init();
+			s_loading = true;
+			loaded = core.load(&info);
+			s_loading = false;
+			if (loaded)
+				core.unload();
+			core.deinit();
+			printf("saveapi VFS probe %s: %u mutation attempts\n", s_case->name, s_vfs_mutations);
+			ok = loaded && s_gets == 1 && !s_bad_get &&
+				(s_vfs_mutations != 0) == s_case->allow_dirs && ok;
+		}
+		return ok ? 0 : 1;
+	}
+	if (lifecycle)
+	{
+		sprintf(s_save_dir, "%s/saves", argv[2]);
+		for (i = 0; i < sizeof(s_lifecycle) / sizeof(s_lifecycle[0]); i++)
+			if (!test_instance_startup(&core, argv[2], &s_lifecycle[i],
+					!strncmp(s_lifecycle[i].name, "boot-", 5) ? (int)i + 1 : -1, true))
+				ok = false;
+		return ok ? 0 : 1;
+	}
 	for (i = 0; i < sizeof(s_startup) / sizeof(s_startup[0]); i++)
-		if (!test_instance_startup(&core, argv[2], &s_startup[i], -1))
+		if (!test_instance_startup(&core, argv[2], &s_startup[i], -1, false))
 			ok = false;
 	for (i = 0; i < sizeof(reuse) / sizeof(reuse[0]); i++)
-		if (!test_instance_startup(&core, argv[2], &reuse[i], (int)(i + 1) * 0x11))
+		if (!test_instance_startup(&core, argv[2], &reuse[i], (int)(i + 1) * 0x11, false))
 			ok = false;
 	for (i = 0; i < sizeof(descriptor) / sizeof(descriptor[0]); i++)
 		if (!test_card_descriptors(&core, argv[2], &descriptor[i], i != 1, i == 2, i == 3, i == 4, SA_ORDINARY))

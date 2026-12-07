@@ -45,12 +45,29 @@ function shm_path(path) {
 	return path ~ /^\/dev\/shm\/(pcsx2_|GS\.mem\.)[^/]+$/
 }
 
-function syscall(line,    call, args, result, failed, i, n, fdargs, path, in_work, in_cache, writing) {
-	if (line ~ /^write(v)?\(1<.*" *saveapi cache audit begin/) {
+function syscall(line,    call, args, result, failed, i, n, fdargs, path, in_work, in_cache, outside, writing) {
+	if (phase != "" && line ~ /^write\(1</) {
+		if (index(line, "\"saveapi BEGIN " phase "\\n\"")) {
+			markers++
+			active = 1
+			return
+		}
+		if (index(line, "\"saveapi GET " phase "\\n\"") && active) {
+			gets++
+			return
+		}
+		if (index(line, "\"saveapi END " phase "\\n\"") && active) {
+			ends++
+			active = 0
+			return
+		}
+	}
+	if (phase == "" && line ~ /^write(v)?\(1<.*" *saveapi cache audit begin/) {
 		markers++
+		active = 1
 		return
 	}
-	if (!markers || !match(line, /^[[:alnum:]_]+\(/))
+	if (!active || !match(line, /^[[:alnum:]_]+\(/))
 		return
 	call = substr(line, 1, RLENGTH - 1)
 	args = substr(line, RLENGTH + 1)
@@ -73,8 +90,10 @@ function syscall(line,    call, args, result, failed, i, n, fdargs, path, in_wor
 			if (result ~ /^[0-9]+([< ]|$)/) {
 				created[path]++
 				shm_created++
-			} else if (!failed)
+			} else {
+				print "FAIL " key ": named shared-memory create: " line
 				bad = 1
+			}
 			return
 		}
 		if (!writing && n && within(path, cache))
@@ -86,7 +105,7 @@ function syscall(line,    call, args, result, failed, i, n, fdargs, path, in_wor
 		if (call ~ /^symlink/)
 			paths[1] = paths[2] # The target string is data.
 		if (call ~ /^unlink/ && shm_path(paths[1])) {
-			if (result == "0") {
+			if (result == "0" && created[paths[1]] > unlinked[paths[1]]) {
 				unlinked[paths[1]]++
 				shm_unlinked++
 			} else {
@@ -107,19 +126,35 @@ function syscall(line,    call, args, result, failed, i, n, fdargs, path, in_wor
 		# stdout/stderr are captured by the fixture outside the tracee.
 		if (call ~ /^write/ && fdargs[1] ~ /^[12]</ && path == diagnostic)
 			return
+		if (fdargs[i] ~ />\(deleted\)/ &&
+		    (path ~ /^\/memfd:/ || (shm_path(path) && unlinked[path] && created[path] == unlinked[path])))
+			return
 		paths[1] = path
 		n = 1
 	} else
 		return
 
 	for (i = 1; i <= n; i++) {
+		if (paths[i] == "")
+			continue
 		in_work = in_work || within(paths[i], root)
 		in_cache = in_cache || within(paths[i], cache)
+		if (phase != "" && !within(paths[i], cache)) {
+			outside = 1
+			print "  " key " outside current root: " paths[i] ": " line
+		}
 	}
+	outside_mutations += outside
 	if (in_work) {
 		mutations++
 		failed_mutations += failed
-		if (mode == "secondary")
+		if (call ~ /^mmap/)
+			maps++
+		if (call ~ /^write/)
+			writes++
+		if (!gets && phase != "")
+			before_get++
+		if (mode == "secondary" || mode == "lifecycle-protected")
 			print "  " key " mutation: " line
 	}
 	if (in_cache)
@@ -158,7 +193,15 @@ END {
 		}
 	printf "%s: %u cache read opens, %u cache mutation attempts; %u owned mutation attempts (%u failed); named shm %u attempts, %u created, %u unlinked\n", \
 		key, cache_reads, cache_mutations, mutations, failed_mutations, shm_attempts, shm_created, shm_unlinked
+	if (phase != "")
+		printf "%s: %u mutations outside current root; %u writable mappings, %u writes, GET %u, END %u\n", \
+			key, outside_mutations, maps, writes, gets, ends
 	exit (bad || markers != 1 ||
+		(phase != "" && (gets != 1 || ends != 1 || before_get)) ||
+		(mode == "lifecycle-probe" && (mutations != 10 || failed_mutations != 2 ||
+			outside_mutations != 2 || maps != 1 || writes != 1)) ||
+		(mode == "lifecycle-primary" && (!mutations || !maps || outside_mutations)) ||
+		(mode == "lifecycle-protected" && (mutations || outside_mutations)) ||
 		(mode == "probe" && (mutations != 6 || cache_mutations != 1 || failed_mutations != 2)) ||
 		(mode == "primary" && !cache_mutations) ||
 		(mode == "secondary" && (mutations || cache_reads)))

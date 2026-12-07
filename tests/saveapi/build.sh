@@ -2,6 +2,8 @@
 # Run the Save API fixture against a built core. LRPS2_SAVEAPI_INCLUDE
 # points to the trial header's directory; the synced header has no API.
 # LRPS2_SAVEAPI_TRACE can retain the Linux syscall audit after the run.
+# LRPS2_SAVEAPI_LIFECYCLE_WORK retains the lifecycle traces and fixtures
+# in a new directory.
 # LRPS2_SAVEAPI_RENDERER_CACHE=1 also exercises the Vulkan renderer caches.
 set -eu
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -23,6 +25,7 @@ case "$OS" in
 	*)                    LIBS="-ldl"; SUFFIX=so ;;
 esac
 CORE=${LRPS2_CORE:-"$ROOT/pcsx2_libretro.$SUFFIX"}
+case "$CORE" in /*) ;; *) CORE="$PWD/$CORE" ;; esac
 SCRATCH=$(mktemp -d)
 SCRATCH=$(CDPATH= cd -- "$SCRATCH" && pwd -P)
 trap 'rm -rf "${SCRATCH:?}"' EXIT
@@ -42,14 +45,26 @@ if [ "$OS" != Linux ]; then
 	exit 0
 fi
 if ! command -v strace >/dev/null; then
-	echo "FAIL: strace is required to audit attempted native mkdir"
+	echo "FAIL: strace is required to audit native mutation attempts"
 	exit 1
 fi
 
 TRACE=${LRPS2_SAVEAPI_TRACE:-"$SCRATCH/syscalls.log"}
+case "$TRACE" in /*) ;; *) TRACE="$PWD/$TRACE" ;; esac
+mkdir "$SCRATCH/fixtures"
+for dir in cwd tmp home config cache data state; do
+	mkdir "$SCRATCH/fixtures/$dir"
+done
+work="$SCRATCH/fixtures"
 test_status=0
-timeout 300 strace -f -y -s 1024 -e trace=%file,write,pwrite64,ftruncate,fallocate -o "$TRACE" \
-	"$SCRATCH/saveapi" "$CORE" "$SCRATCH" || test_status=$?
+(
+	cd "$work/cwd"
+	export HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
+	export XDG_DATA_HOME="$work/data" XDG_STATE_HOME="$work/state"
+	export TMPDIR="$work/tmp" TEMP="$work/tmp" TMP="$work/tmp"
+	timeout 300 strace -f -y -s 1024 -e trace=%file,fchdir,write,pwrite64,ftruncate,fallocate -o "$TRACE" \
+		"$SCRATCH/saveapi" "$CORE" "$work"
+) || test_status=$?
 
 # Hybrid VFS resolves native paths without frontend callbacks. Count every
 # mkdir (including failures) during each failed-load case, then correlate
@@ -60,7 +75,7 @@ for mode in primary secondary read-only unknown legacy; do
 		primary|legacy) allow=1 ;;
 		*)              allow=0 ;;
 	esac
-	awk -v mode="$mode" -v root="$SCRATCH/$mode" -v allow="$allow" '
+	awk -v mode="$mode" -v root="$work/$mode" -v allow="$allow" '
 		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN " mode "\\n\"") { begin = NR }
 		/ write\(1[<,]/ && index($0, "\"saveapi GET " mode "\\n\"") { get = NR }
 		/ write\(1[<,]/ && index($0, "\"saveapi END " mode "\\n\"") { end = NR }
@@ -99,7 +114,7 @@ for mode in boot-primary-first boot-secondary boot-primary-again; do
 		boot-secondary) allow=0 ;;
 		*)              allow=1 ;;
 	esac
-	awk -v mode="$mode" -v scratch="$SCRATCH/" -v root="$SCRATCH/$mode/pcsx2/bios/saveapi." -v allow="$allow" '
+	awk -v mode="$mode" -v scratch="$work/" -v root="$work/$mode/pcsx2/bios/saveapi." -v allow="$allow" '
 		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN " mode "\\n\"") { begin = NR }
 		/ write\(1[<,]/ && index($0, "\"saveapi END " mode "\\n\"") { end = NR }
 		begin && !end {
@@ -140,7 +155,7 @@ for mode in cards-partial cards-partial-secondary cards-partial-readonly cards-p
 		cards-partial) access=O_RDWR ;;
 		*)             access=O_RDONLY ;;
 	esac
-	awk -v mode="$mode" -v root="$SCRATCH/$mode/pcsx2/memcards/" -v access="$access" '
+	awk -v mode="$mode" -v root="$work/$mode/pcsx2/memcards/" -v access="$access" '
 		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN " mode "\\n\"") { begin = NR }
 		/ write\(1[<,]/ && index($0, "\"saveapi LOADED " mode "\\n\"") { loaded = NR }
 		/ write\(1[<,]/ && index($0, "\"saveapi END " mode "\\n\"") { end = NR }
@@ -166,7 +181,7 @@ for mode in cards-partial cards-partial-secondary cards-partial-readonly cards-p
 done
 
 if [ "${LRPS2_SAVEAPI_CARD_OPS:-}" = 1 ]; then
-	awk -v path="$SCRATCH/cards-multitap/pcsx2/memcards/Mcd-Multitap1-Slot02.ps2" '
+	awk -v path="$work/cards-multitap/pcsx2/memcards/Mcd-Multitap1-Slot02.ps2" '
 		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN cards-multitap\\n\"") { begin = NR }
 		/ write\(1[<,]/ && index($0, "\"saveapi LOADED cards-multitap\\n\"") { loaded = NR }
 		begin && !loaded && / (open|openat)\(/ && /O_RDWR/ && index($0, "\"" path "\"") { opened++ }
@@ -178,7 +193,7 @@ if [ "${LRPS2_SAVEAPI_CARD_OPS:-}" = 1 ]; then
 	' "$TRACE" || audit_status=1
 fi
 for mode in hdd-missing-primary hdd-missing-secondary hdd-existing-secondary hdd-python2-secondary hdd-runtime-secondary; do
-	awk -v mode="$mode" -v path="$SCRATCH/$mode/pcsx2/DEV9hdd.raw" '
+	awk -v mode="$mode" -v path="$work/$mode/pcsx2/DEV9hdd.raw" '
 		/ write\(1[<,]/ && index($0, "\"saveapi BEGIN " mode "\\n\"") { begin = NR }
 		/ write\(1[<,]/ && index($0, "\"saveapi LOADED " mode "\\n\"") { loaded = NR }
 		/ write\(1[<,]/ && index($0, "\"saveapi REOPEN " mode "\\n\"") { reopen = NR }
@@ -213,6 +228,10 @@ for mode in hdd-missing-primary hdd-missing-secondary hdd-existing-secondary hdd
 done
 
 [ "$test_status" -eq 0 ] && [ "$audit_status" -eq 0 ] || exit 1
+LIFECYCLE=${LRPS2_SAVEAPI_LIFECYCLE_WORK:-"$SCRATCH/lifecycle-work"}
+mkdir "$LIFECYCLE"
+LIFECYCLE=$(CDPATH= cd -- "$LIFECYCLE" && pwd -P)
+sh "$DIR/lifecycle.sh" "$SCRATCH/saveapi" "$CORE" "$LIFECYCLE"
 if [ "${LRPS2_SAVEAPI_RENDERER_CACHE:-}" = 1 ]; then
 	sh "$DIR/cache.sh"
 fi
