@@ -2705,6 +2705,18 @@ bool retro_load_game(const struct retro_game_info* game)
 	VMBootParameters boot_params;
 	const char* system_base = NULL;
 	int format;
+#ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
+	struct retro_save_frontend_interface save_frontend;
+
+	memset(&save_frontend, 0, sizeof(save_frontend));
+	save_frontend.interface_version = RETRO_SAVE_INTERFACE_VERSION;
+	save_frontend.storage_kinds = RETRO_SAVE_STORAGE_BIT(RETRO_SAVE_STORAGE_CORE_FILE);
+	save_frontend.item_flags = RETRO_SAVE_FLAG_UNLOAD_WRITES;
+	emu_set_persistence_allowed(!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE,
+				&save_frontend) || save_frontend.instance == RETRO_SAVE_INSTANCE_PRIMARY);
+#else
+	emu_set_persistence_allowed(true);
+#endif
 
 	/* No game yet: its patches' options are hidden until it is named. */
 	retro_atomic_store_release_int(&patch_game_found, 0);
@@ -2751,7 +2763,8 @@ bool retro_load_game(const struct retro_game_info* game)
 	s_option_fast_boot   = true;
 
 	emu_folders_load_config(s_option_memcards);
-	emu_folders_ensure_exist();
+	if (emu_persistence_allowed())
+		emu_folders_ensure_exist();
 	s_cpu_thread_initialized = true;
 	if (!vm_cpu_thread_initialize())
 	{
